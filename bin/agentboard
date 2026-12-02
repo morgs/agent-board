@@ -130,6 +130,38 @@ hhmm()  { date +%H:%M; }
 tilde() { printf '%s' "${1/#$HOME/\~}"; }
 
 # --- process helpers -------------------------------------------------------
+# A sandbox with a process table of its own: Codex runs a command that its rules
+# do not allow outright in one (workspace-write on Linux, bubblewrap), where the
+# command is pid 1 or 2 and no process outside it can be seen. Every pid in a
+# session file is then a number this process cannot check: `kill -0` says "gone"
+# for live agents, /proc/<pid> is some sandbox process or nothing, and the walk up
+# the tree never reaches the agent. So in there the board trusts its files for
+# who is live (the hooks and sweeps outside keep them true), finds its own session
+# by the Codex thread id, and removes nothing because a pid looks gone.
+# The host's namespace is the kernel's first one, whose inode is fixed. A board
+# that runs whole inside a container names that container's namespace in
+# AGENT_BOARD_HOST_PIDNS. No /proc (macOS): no such sandbox.
+AB_FOREIGN_NS=0
+ab_ns=$(readlink /proc/self/ns/pid 2>/dev/null) || ab_ns=""
+[ -n "$ab_ns" ] && [ "$ab_ns" != "${AGENT_BOARD_HOST_PIDNS:-pid:[4026531836]}" ] && AB_FOREIGN_NS=1
+unset ab_ns
+in_sandbox() { [ "$AB_FOREIGN_NS" = 1 ]; }
+
+# Is that process still there? In the sandbox nobody can say, and the answer must
+# be yes: a "no" there deletes a live session's leases, its end records, its file.
+pid_alive() {   # pid_alive <pid>
+  [ -n "${1:-}" ] || return 1
+  in_sandbox && return 0
+  kill -0 "$1" 2>/dev/null
+}
+
+sandbox_no_session() {   # why a command in the sandbox has no session, on stderr
+  printf 'agentboard: this command runs in a sandbox with a process table of its own (Codex workspace-write), and found no session of its own on the board' >&2
+  if [ -n "${CODEX_THREAD_ID:-}" ]; then printf ' (no ACTIVE session with session: %s).\n' "$CODEX_THREAD_ID" >&2
+  else printf ' (CODEX_THREAD_ID is not set).\n' >&2; fi
+  printf 'Nothing was written. Run the agentboard command on its own, so that the allow rule runs it outside the sandbox, or ask to run it with escalation.\n' >&2
+}
+
 # The agent process (claude/codex/...) is the common ancestor of both the hook
 # processes and the model's own Bash tool calls, so naming session files after
 # its pid lets any descendant find the right file.
@@ -141,7 +173,11 @@ is_agent_comm() {   # is_agent_comm <pid>: is that process a coding agent?
 }
 
 agent_pid() {
-  local pid=$$ i=0
+  local pid=$$ i=0 f
+  if in_sandbox; then   # the tree stops at the sandbox: the session file knows the pid
+    f=$(find_file) && get_field "$f" pid
+    return 0
+  fi
   while [ "${pid:-0}" -gt 1 ] && [ "$i" -lt 15 ]; do
     if is_agent_comm "$pid"; then printf '%s' "$pid"; return 0; fi
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')
@@ -158,6 +194,7 @@ agent_pid() {
 proc_start() {   # proc_start <pid> -> the same text for the whole life of that process, or nothing
   local s
   [ -n "${1:-}" ] || return 0
+  in_sandbox && return 0    # /proc/<pid> there is a sandbox process, or nothing
   if [ -r "/proc/$1/stat" ]; then
     { IFS= read -r s < "/proc/$1/stat"; } 2>/dev/null || return 0
     s=${s##*) }               # the command name may hold spaces and brackets
@@ -286,6 +323,7 @@ session_ok() {   # session_ok <file>: it has a pid in its frontmatter
 
 find_file() {
   local pid=$$ i=0
+  in_sandbox && { find_file_sandbox; return; }
   while [ "${pid:-0}" -gt 1 ] && [ "$i" -lt 15 ]; do
     # The nearest file up the tree is this session's, usable or not: walking past
     # a broken one would hand a nested agent its parent's identity.
@@ -305,12 +343,46 @@ find_file() {
   return 1
 }
 
+# In the sandbox the walk up the tree means nothing: the pids are the sandbox's,
+# and a file named after one (1.md, 2.md) is some other session's, or a phantom.
+# A Codex command carries its thread id, which the session file holds from its
+# claim. Without it, the pane, when exactly one live session sits in it. Two
+# files, or none: no session, and the caller says so. Never a guess.
+find_file_sandbox() {
+  local f hit="" n=0 pane
+  if [ -n "${CODEX_THREAD_ID:-}" ]; then
+    for f in "$SESS"/*.md; do
+      [ -e "$f" ] || continue
+      [ "$(get_field "$f" session)" = "$CODEX_THREAD_ID" ] || continue
+      session_ok "$f" || continue
+      hit=$f; n=$((n+1))
+    done
+    [ "$n" = 1 ] && { printf '%s' "$hit"; return 0; }
+    return 1
+  fi
+  pane=${HERDR_PANE_ID:-${TMUX_PANE:-}}; pane=${pane//[$' \t\r\n']/}
+  [ -n "$pane" ] || return 1
+  for f in "$SESS"/*.md; do
+    [ -e "$f" ] || continue
+    [ "$(get_field "$f" pane)" = "$pane" ] || continue
+    [ "$(get_field "$f" status)" = ACTIVE ] || continue
+    session_ok "$f" || continue
+    hit=$f; n=$((n+1))
+  done
+  [ "$n" = 1 ] && { printf '%s' "$hit"; return 0; }
+  return 1
+}
+
 # A lease records the agent pid that took it, and that agent is an ancestor of
 # every hook and command it runs. Asking the process tree, not the session file,
 # keeps a lease its holder's even when sweep has dropped the file.
 is_my_ancestor() {   # is_my_ancestor <pid>
-  local pid=$$ i=0
+  local pid=$$ i=0 f
   [ -n "${1:-}" ] || return 1
+  if in_sandbox; then   # the agent is outside the sandbox: its session file names it
+    f=$(find_file) || return 1
+    [ "$(get_field "$f" pid)" = "$1" ]; return
+  fi
   while [ "${pid:-0}" -gt 1 ] && [ "$i" -lt 15 ]; do
     [ "$pid" = "$1" ] && return 0
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')
@@ -998,7 +1070,11 @@ is_live() {
 live_by() {   # live_by <file> <status> <pid> <epoch>
   local f=$1 pid=$3 epoch=$4
   [ "$2" = "ACTIVE" ] || return 1
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  [ -n "$pid" ] || return 1
+  # In the sandbox no pid can be checked: an ACTIVE file is live. The hooks and
+  # sweeps that run outside mark or drop the files of agents that have gone.
+  in_sandbox && return 0
+  kill -0 "$pid" 2>/dev/null || return 1
   [ -n "$epoch" ] && [ $(( $(now_e) - epoch )) -lt "$STALE_SECS" ] 2>/dev/null && return 0
   # Past the heartbeat age: an agent idle all evening is still reachable while its
   # pid runs an agent. The comm check is what keeps a pid since reused by some
@@ -1318,7 +1394,7 @@ env_owner() {   # env_owner <name> -> owner record of a LIVE lease, else clears 
         return 1
       fi ;;
     *)
-      if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+      if [ -z "$pid" ] || ! pid_alive "$pid"; then
         rm -rf "$d" 2>/dev/null
         return 1
       fi ;;
@@ -1578,7 +1654,7 @@ vault_owner() {   # -> the owner record of a LIVE lease, or nothing
   [ -d "$VLEASE" ] || return 1
   local pid=""
   [ -f "$VLEASE/owner" ] && pid=$(sed -n 's/^pid: //p' "$VLEASE/owner" 2>/dev/null | head -1)
-  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+  if [ -z "$pid" ] || ! pid_alive "$pid"; then
     rm -rf "$VLEASE" 2>/dev/null
     return 1
   fi
@@ -1957,6 +2033,7 @@ end_pid() {   # end_pid <agent pid>
 apply_ended() {   # apply_ended <agent pid> -> 1 when an end waits and the lock could not be had
   local p=$1 f="$SESS/$1.md" m now line rps rsid stored hit=0
   local -a seen=()
+  in_sandbox && return 0                # whose end it is cannot be told from in there
   set -- "$LOCKS/end.$p."*
   [ -e "$1" ] || return 0               # the usual case: nothing waits, no lock taken
   board_lock || { board_unlock; return 1; }
@@ -2017,6 +2094,13 @@ cmd_claim() {
       *) shift;;
     esac
   done
+  # A claim from the sandbox would be filed under a sandbox pid (1.md, 2.md): a
+  # phantom that takes a person and that no later command finds again. The
+  # session start hook runs outside and has made the claim already.
+  if in_sandbox; then
+    find_file >/dev/null && return 0
+    sandbox_no_session; return 1
+  fi
   [ -n "$pid" ] || pid=$(agent_pid)
   [ -n "$cwd" ] || cwd=$PWD
   [ -n "$agent" ] || agent=$(detect_agent)
@@ -3132,12 +3216,12 @@ resolve_local() {   # <name|pid> -> pid on stdout, or 1 with a reason on stderr
 
 post_msg() {   # post_msg <to-pid-or-*> <text...>
   local to=$1; shift
-  local f me pid name agent repo
-  me=$(working_file) || return 1
+  local f me pid name agent repo wrc
+  me=$(working_file) || return 1   # in the sandbox, cmd_claim has said why
   pid=$(get_field "$me" pid); name=$(name_of "$me"); agent=$(get_field "$me" agent)
   repo=$(get_field "$me" repo)
   f="$MSGS/$(now_e).$pid.$RANDOM.md"
-  cat > "$f" <<EOF
+  { cat > "$f"; } 2>/dev/null <<EOF
 from_pid: $pid
 from_name: ${name:--}
 from_agent: ${agent:-unknown}
@@ -3148,6 +3232,11 @@ time: $(now_h)
 
 $*
 EOF
+  wrc=$?
+  [ "$wrc" = 0 ] && [ -s "$f" ] || {
+    rm -f "$f" 2>/dev/null
+    printf 'agentboard: could not write the message to %s.\n' "$MSGS" >&2
+    return 1; }
   printf '%s' "$f"
 }
 
@@ -3187,7 +3276,7 @@ render_msg() {
 
 cmd_say() {
   [ $# -gt 0 ] || { printf 'say what?\n' >&2; return 1; }
-  post_msg '*' "$@" >/dev/null
+  post_msg '*' "$@" >/dev/null || { printf 'agentboard: NOT posted. Nothing reached the board.\n' >&2; return 1; }
   local n; n=$(cmd_list 2>/dev/null | grep -c '^●')
   cmd_note "said to all: $*"
   printf 'posted to the board (%s other live agent(s) will pick it up)\n' "${n:-0}"
@@ -3227,6 +3316,13 @@ poke_target() {   # poke_target <pid> <name>
   # The poke command reads a non-Claude target's state from its terminal and
   # declines (exit 75) while it works or has a draft or a dialog open.
   local pcmd; pcmd=$(poke_cmd)
+  # The poke command finds the target's pane in /proc/<pid>, which the sandbox
+  # does not show. Queued, the next tick outside pokes it.
+  if in_sandbox && [ -n "$pcmd" ]; then
+    poke_later "$pid"
+    printf '%s will be poked on the next board tick (this command runs in a sandbox and cannot reach its pane).\n' "${name:-pid $pid}"
+    return 0
+  fi
   if [ -z "$state" ]; then
     if [ -z "$pcmd" ]; then
       printf '%s is not a Claude session — it collects with `agentboard inbox`.\n' "${name:-pid $pid}"
@@ -3265,7 +3361,9 @@ cmd_tell() {
   local target=${1:-}; shift 2>/dev/null
   [ -n "$target" ] && [ $# -gt 0 ] || { printf 'usage: agentboard tell <name|pid> "message"\n' >&2; return 1; }
   local to; to=$(resolve_target "$target") || return 1
-  post_msg "$to" "$@" >/dev/null
+  # A "sent" for a message that was never written is the one failure this must
+  # not have: the sender stops waiting and the recipient never hears.
+  post_msg "$to" "$@" >/dev/null || { printf 'agentboard: NOT sent to %s. No message was written.\n' "$target" >&2; return 1; }
   cmd_note "told $target: $*"
   case "$to" in
     *@*)
@@ -4111,6 +4209,9 @@ retire_and_drop() {   # retire_and_drop <session file> <epoch it stopped looking
 
 cmd_sweep() {
   local nowe; nowe=$(now_e)
+  # Every rule below drops what belongs to a pid that is gone, and in the sandbox
+  # every pid looks gone. The next sweep outside does the work.
+  in_sandbox && return 0
   SW_S=0; SW_M=0; SW_R=0; SW_W=0; SW_L=0; SW_F=0
   # Session ends that waited for the board lock (defer_end). One of a process
   # that is gone has nothing left to do: its leases go with the pid.

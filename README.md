@@ -450,6 +450,30 @@ drops it when the process ends. Without this, a Codex session that ran
 `agentboard done` at the end of a task disappeared from the board for the rest of
 its life, and another session drew its person.
 
+### Inside a sandbox with its own process table
+
+The Codex workspace-write sandbox on Linux gives each command a PID namespace of
+its own. There the command is pid 1 or 2, and no host pid can be seen: `kill -0`
+fails for every agent on the board. `agentboard` compares `/proc/self/ns/pid` with
+the host's and, when they differ, changes four things:
+
+- **An ACTIVE session is live.** No pid can be checked, so the status decides. The
+  hooks and sweeps that run outside mark or drop the files of agents that have gone.
+- **The agent finds its own session by its Codex thread id** (`CODEX_THREAD_ID`,
+  matched against `session:`), or, with no thread id, by its pane (`HERDR_PANE_ID`
+  or `TMUX_PANE`). It never claims a new session from in there: the pid it would
+  claim under is the sandbox's own. When it finds none, `tell`, `say`, `hold` and
+  the other writes stop with an error and exit 1. Nothing is written.
+- **Nothing is swept or ended.** `sweep` and the end markers do nothing, so no live
+  session, lease or hold is removed on a check that cannot see.
+- **A poke is queued**, not run: the poke command finds the target's pane in
+  `/proc/<pid>`, which the sandbox hides. The next tick outside sends it.
+
+The host namespace is `pid:[4026531836]`, a fixed inode on Linux. If the board
+itself runs in a container, set `AGENT_BOARD_HOST_PIDNS` to that container's
+`readlink /proc/self/ns/pid`. `test/sandbox-pidns.sh` covers this, in a real Codex
+sandbox when `codex` is installed.
+
 ## Names
 
 A Claude Code session's name — what `/rename` sets — is read straight out of

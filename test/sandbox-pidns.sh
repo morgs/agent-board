@@ -1,0 +1,128 @@
+#!/bin/bash
+# Verifies the board from inside a sandbox with a process table of its own (the
+# Codex workspace-write sandbox on Linux). There no host pid can be checked, so a
+# live agent must not look dead, the agent must find its own session by its Codex
+# thread id, nothing may claim a session for the sandbox's own pid, nothing may be
+# swept, and a message that could not be written must not be reported as sent.
+#
+# Runs each case twice: once with the host's namespace declared foreign
+# (AGENT_BOARD_HOST_PIDNS), and once in a real PID namespace via unshare, where
+# that is allowed. Runs against a throwaway AGENT_BOARD_DIR.
+set -uo pipefail
+AB=${AB:-$HOME/agent-board/bin/agentboard}
+export AGENT_BOARD_DIR
+AGENT_BOARD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentboard-sbx.XXXXXX")
+export AGENT_BOARD_CC_SESSIONS="$AGENT_BOARD_DIR/cc-sessions"
+mkdir -p "$AGENT_BOARD_CC_SESSIONS"
+unset CODEX_THREAD_ID HERDR_PANE_ID TMUX_PANE
+FAKES=()
+cleanup() { for p in ${FAKES+"${FAKES[@]}"}; do kill "$p" 2>/dev/null; done; rm -rf "$AGENT_BOARD_DIR"; }
+trap cleanup EXIT
+
+pass=0; fail=0
+ok()   { pass=$((pass+1)); printf '  ok    %s\n' "$1"; }
+bad()  { fail=$((fail+1)); printf '  FAIL  %s\n' "$1"; }
+check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want [$3] got [$2])"; fi; }
+has()  { if printf '%s' "$2" | grep -q "$3"; then ok "$1"; else bad "$1 — no /$3/ in: $2"; fi; }
+hasnt(){ if printf '%s' "$2" | grep -q "$3"; then bad "$1 — unexpected /$3/"; else ok "$1"; fi; }
+
+# Two live agents, claimed from outside as the hooks would: a Claude peer, and
+# the Codex agent whose commands the sandbox runs.
+sleep 3000 & PEER=$!; disown $PEER 2>/dev/null; FAKES+=("$PEER")
+sleep 3000 & ME=$!;   disown $ME 2>/dev/null;   FAKES+=("$ME")
+"$AB" claim --pid "$PEER" --agent claude --name metrics --session peer-thread \
+      --cwd "$HOME/work/infra" >/dev/null
+"$AB" claim --pid "$ME" --agent codex --name lantern --session codex-thread-1 \
+      --cwd "$HOME/work/infra" >/dev/null
+sed -i 's/^pane: .*/pane: w9:pT1/' "$AGENT_BOARD_DIR/sessions/$ME.md"
+# A lease held by the peer: a sweep from the sandbox must not clear it.
+LEASE="$AGENT_BOARD_DIR/locks/env/testbox.lease"
+mkdir -p "$LEASE"; printf 'pid: %s\nwhat: test\n' "$PEER" > "$LEASE/owner"
+
+POKE=$AGENT_BOARD_DIR/poke.sh
+printf '#!/bin/sh\necho "$@" >> %s/poked\n' "$AGENT_BOARD_DIR" > "$POKE"; chmod +x "$POKE"
+
+msgs() { find "$AGENT_BOARD_DIR/messages" -name '*.md' 2>/dev/null | wc -l | tr -d ' '; }
+phantoms() { ls "$AGENT_BOARD_DIR/sessions" | grep -cE '^[0-9]{1,3}\.md$'; }
+
+run_mode() {   # run_mode <label> <runner...>
+  local label=$1; shift
+  local -a R=("$@")
+  local out rc n0 f
+  echo
+  echo "$label"
+
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" tell metrics "ping $label" 2>&1); rc=$?
+  check 'tell by name exits 0' "$rc" 0
+  has   'tell resolves the live peer' "$out" "pid $PEER"
+  hasnt 'the peer does not look dead' "$out" 'no live agent'
+  f=$(grep -l "ping $label" "$AGENT_BOARD_DIR"/messages/*.md 2>/dev/null | head -1)
+  if [ -n "$f" ]; then
+    ok 'the message file is written'
+    has 'it comes from my session' "$(cat "$f")" "lantern"
+    has 'and goes to the peer' "$(cat "$f")" "$PEER"
+  else
+    bad 'the message file is written'
+  fi
+
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" say "all $label" 2>&1); rc=$?
+  check 'say exits 0' "$rc" 0
+
+  n0=$(msgs)
+  out=$("${R[@]}" "$AB" tell metrics "lost $label" 2>&1); rc=$?
+  check 'with no thread id, tell fails' "$rc" 1
+  has   'and says it was not sent' "$out" 'NOT sent'
+  check 'and writes no message' "$(msgs)" "$n0"
+
+  out=$(CODEX_THREAD_ID=no-such-thread "${R[@]}" "$AB" tell metrics "lost $label" 2>&1); rc=$?
+  check 'with an unknown thread id, tell fails' "$rc" 1
+  check 'and writes no message' "$(msgs)" "$n0"
+
+  out=$(HERDR_PANE_ID=w9:pT1 "${R[@]}" "$AB" tell metrics "pane $label" 2>&1); rc=$?
+  check 'with no thread id, the pane finds the session' "$rc" 0
+
+  # The poke command reads the target's pane from /proc/<pid>, which the sandbox
+  # hides: the poke is queued for the next tick outside instead.
+  rm -rf "$AGENT_BOARD_DIR/pokes" "$AGENT_BOARD_DIR/poked"
+  out=$(CODEX_THREAD_ID=codex-thread-1 AGENT_BOARD_POKE_CMD="$POKE" "${R[@]}" "$AB" tell metrics "poke $label" 2>&1)
+  has 'the poke is queued for a later tick' "$out" 'next board tick'
+  [ -f "$AGENT_BOARD_DIR/pokes/$PEER" ] && ok 'the queue entry is there' || bad 'the queue entry is there'
+  [ -e "$AGENT_BOARD_DIR/poked" ] && bad 'the poke command did not run' || ok 'the poke command did not run'
+
+  CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" sweep >/dev/null 2>&1
+  CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" board >/dev/null 2>&1
+  check 'no phantom session for the sandbox pid' "$(phantoms)" 0
+  [ -f "$AGENT_BOARD_DIR/sessions/$PEER.md" ] && ok 'the peer session survives' || bad 'the peer session survives'
+  [ -f "$AGENT_BOARD_DIR/sessions/$ME.md" ]   && ok 'my session survives'       || bad 'my session survives'
+  [ -f "$LEASE/owner" ] && ok 'the lease survives'        || bad 'the lease survives'
+  has 'status stays ACTIVE' "$(grep '^status:' "$AGENT_BOARD_DIR/sessions/$PEER.md")" ACTIVE
+}
+
+# Outside the sandbox nothing changes: a name resolves by its pid as before.
+echo 'host'
+has 'the host sees the peer on the board' "$("$AB" board 2>&1)" 'metrics'
+
+run_mode 'declared foreign namespace' env AGENT_BOARD_HOST_PIDNS='pid:[0]'
+
+if unshare -Urpf --mount-proc true 2>/dev/null; then
+  run_mode 'real PID namespace (unshare)' unshare -Urpf --mount-proc
+else
+  echo
+  echo 'real PID namespace: skipped (unshare not allowed here)'
+fi
+
+# The sandbox itself, when Codex is installed: bubblewrap with its own PID
+# namespace, writing only to the board.
+if command -v codex >/dev/null 2>&1 \
+   && codex sandbox -c sandbox_mode=workspace-write true >/dev/null 2>&1; then
+  run_mode 'Codex workspace-write sandbox' codex sandbox \
+    -c sandbox_mode=workspace-write \
+    -c "sandbox_workspace_write.writable_roots=[\"$AGENT_BOARD_DIR\"]"
+else
+  echo
+  echo 'Codex sandbox: skipped (codex not installed or the sandbox would not start)'
+fi
+
+echo
+printf '%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" = 0 ]
