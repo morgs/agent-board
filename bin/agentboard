@@ -1884,8 +1884,10 @@ cmd__env_hub() {   # the hub's side of a peer's lease: take | free | sync
       name=${2:-} owner=${3:-}
       env_ok_name "$name" || return 2
       d=$(env_dir "$name")
+      board_lock || { board_unlock; return 0; }   # the relay's sync is the backstop
       cur=$(sed -n 's/^pid: //p' "$d/owner" 2>/dev/null | head -1)
       [ -n "$owner" ] && [ "$cur" = "$owner" ] && rm -rf "$d"
+      board_unlock
       return 0 ;;
     sync)   # sync <label> <secs> [name=label:pid ...]: renew those, drop the label's others
       local label=${2:-} keep
@@ -1896,15 +1898,22 @@ cmd__env_hub() {   # the hub's side of a peer's lease: take | free | sync
       for d in "$ENVLEASES"/*.lease; do
         [ -d "$d" ] || continue
         n=$(basename "$d" .lease)
+        # The owner is read and acted on under the board lock, as a take
+        # publishes its owner under it: a lease retaken in between is the new
+        # owner's, and this sync must not drop it on the old owner's record.
+        board_lock || { board_unlock; continue; }
         cur=$(sed -n 's/^pid: //p' "$d/owner" 2>/dev/null | head -1)
-        case "$cur" in "$label":*) ;; *) continue ;; esac
-        case "$keep" in
-          *" $n=$cur "*)
-            sed -i.bak "s/^expires: .*/expires: $((now + secs))/" "$d/owner"; rm -f "$d/owner.bak" ;;
-          *)   # gone on the peer — unless so new that this sync was sent before it
-            taken=$(sed -n 's/^taken: //p' "$d/owner" 2>/dev/null | head -1 | tr -dc 0-9)
-            [ $((now - ${taken:-0})) -ge 60 ] && rm -rf "$d" ;;
+        case "$cur" in
+          "$label":*)
+            case "$keep" in
+              *" $n=$cur "*)
+                sed -i.bak "s/^expires: .*/expires: $((now + secs))/" "$d/owner"; rm -f "$d/owner.bak" ;;
+              *)   # gone on the peer — unless so new that this sync was sent before it
+                taken=$(sed -n 's/^taken: //p' "$d/owner" 2>/dev/null | head -1 | tr -dc 0-9)
+                [ $((now - ${taken:-0})) -ge 60 ] && rm -rf "$d" ;;
+            esac ;;
         esac
+        board_unlock
       done
       return 0 ;;
   esac

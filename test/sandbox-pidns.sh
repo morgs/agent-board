@@ -180,6 +180,30 @@ if command -v flock >/dev/null 2>&1; then
   [ -f "$RL/owner" ] && ok 'a lease taken while a removal waited for the lock survives' \
     || bad 'a lease taken while a removal waited for the lock survives'
   rm -rf "$RL"
+
+  # The hub's relay sync drops a peer's lease the peer no longer reports. A
+  # sync that read an old expired owner, then waited, must not drop the lease
+  # another machine took in between.
+  HL="$AGENT_BOARD_DIR/locks/env/hubbox.lease"; old=$(( $(date +%s) - 600 ))
+  mkdir -p "$HL"
+  printf 'pid: mac:111\nname: old\ntaken: %s\nexpires: %s\n' "$old" "$old" > "$HL/owner"
+  exec 8>>"$AGENT_BOARD_DIR/locks/board.flock"; flock 8
+  "$AB" _env_hub sync mac 300 >/dev/null 2>&1 & SP=$!
+  sleep 1
+  [ -f "$HL/owner" ] && ok 'the relay sync waits for the board lock' \
+    || bad 'the relay sync waits for the board lock'
+  printf 'pid: mac:222\nname: new\ntaken: %s\nexpires: %s\n' "$(date +%s)" "$(( $(date +%s) + 300 ))" > "$HL/owner"
+  flock -u 8; exec 8>&-
+  wait "$SP"
+  has 'a lease retaken while the relay sync waited survives' "$(cat "$HL/owner" 2>/dev/null)" 'mac:222'
+  rm -rf "$HL"
+  # Without a retake, the same sync still drops the peer's stale lease.
+  mkdir -p "$HL"
+  printf 'pid: mac:111\nname: old\ntaken: %s\nexpires: %s\n' "$old" "$old" > "$HL/owner"
+  "$AB" _env_hub sync mac 300 >/dev/null 2>&1
+  [ -d "$HL" ] && bad 'the relay sync drops a lease the peer no longer holds' \
+    || ok 'the relay sync drops a lease the peer no longer holds'
+  rm -rf "$HL"
 fi
 
 run_mode 'declared foreign namespace' env AGENT_BOARD_HOST_PIDNS='pid:[0]'
