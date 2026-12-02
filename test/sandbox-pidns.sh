@@ -128,11 +128,13 @@ EOF
     || bad 'a sandboxed retry tick leaves the queue alone'
 
   # A resumed thread with its old DONE file beside the ACTIVE one: the ACTIVE one.
-  sed 's/^status: .*/status: DONE/' "$AGENT_BOARD_DIR/sessions/$ME.md" > "$AGENT_BOARD_DIR/sessions/99999.md"
+  sed -e 's/^status: .*/status: DONE/' -e 's/^pid: .*/pid: 99999/' \
+    "$AGENT_BOARD_DIR/sessions/$ME.md" > "$AGENT_BOARD_DIR/sessions/99999.md"
   out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" tell metrics "resumed $label" 2>&1); rc=$?
   check 'DONE beside ACTIVE for one thread: tell exits 0' "$rc" 0
   f=$(grep -l "resumed $label" "$AGENT_BOARD_DIR"/messages/*.md 2>/dev/null | head -1)
   has 'and sends from the ACTIVE session' "$(cat "${f:-/dev/null}")" "from_pid: $ME"
+  has 'and the old DONE file stays DONE' "$(grep '^status:' "$AGENT_BOARD_DIR/sessions/99999.md")" DONE
   rm -f "$AGENT_BOARD_DIR/sessions/99999.md"
 
   # allow-edit with no session of its own records nothing.
@@ -161,6 +163,24 @@ EOF
 # Outside the sandbox nothing changes: a name resolves by its pid as before.
 echo 'host'
 has 'the host sees the peer on the board' "$("$AB" board 2>&1)" 'metrics'
+
+# Two callers that both saw the same dead lease: the one that removes it looks
+# again under the board lock, so a lease taken in between is not removed. The
+# test holds the lock, lets a status check queue on it, swaps in a live lease,
+# then lets go.
+if command -v flock >/dev/null 2>&1; then
+  RL="$AGENT_BOARD_DIR/locks/env/racebox.lease"
+  mkdir -p "$RL"; touch -d '-5 minutes' "$RL" 2>/dev/null || touch -t 200001010000 "$RL"
+  exec 8>>"$AGENT_BOARD_DIR/locks/board.flock"; flock 8
+  "$AB" env status >/dev/null 2>&1 & SP=$!
+  sleep 1
+  printf 'pid: %s\nname: metrics\n' "$PEER" > "$RL/owner"
+  flock -u 8; exec 8>&-
+  wait "$SP"
+  [ -f "$RL/owner" ] && ok 'a lease taken while a removal waited for the lock survives' \
+    || bad 'a lease taken while a removal waited for the lock survives'
+  rm -rf "$RL"
+fi
 
 run_mode 'declared foreign namespace' env AGENT_BOARD_HOST_PIDNS='pid:[0]'
 

@@ -1398,29 +1398,44 @@ lease_initialising() {   # lease_initialising <dir>
   [ -n "$(find "$1" -maxdepth 0 -mmin -1 2>/dev/null)" ]
 }
 
+# Is this lease's owner gone? A peer's lease lives while its relay renews it; a
+# lease with no owner yet is a take in progress for a minute; any other needs its
+# pid alive.
+lease_dead() {   # lease_dead <dir>
+  local pid="" exp
+  [ -f "$1/owner" ] && pid=$(sed -n 's/^pid: //p' "$1/owner" 2>/dev/null | head -1)
+  case "$pid" in
+    *:*) exp=$(sed -n 's/^expires: //p' "$1/owner" 2>/dev/null | head -1 | tr -dc 0-9)
+         [ -z "$exp" ] || [ "$exp" -le "$(now_e)" ] ;;
+    '')  ! lease_initialising "$1" ;;
+    *)   ! pid_alive "$pid" ;;
+  esac
+}
+
+# Removing a dead lease and taking one happen under the board lock, and the removal
+# looks again once it has the lock. Without that, two callers that both saw the
+# same dead lease could interleave: one removes it and takes the lease, the other
+# then removes the new one. 0 when the lease is gone, 1 when it is held after all
+# (or the lock could not be had: a lease is kept when in doubt).
+lease_drop() {   # lease_drop <dir>
+  local rc=0
+  board_lock || { board_unlock; return 1; }
+  [ -d "$1" ] && lease_dead "$1" && rm -rf "$1" 2>/dev/null
+  [ -d "$1" ] && rc=1
+  board_unlock
+  return "$rc"
+}
+
+lease_record() {   # lease_record <dir>: the owner record, or a placeholder mid-take
+  if [ -s "$1/owner" ]; then cat "$1/owner" 2>/dev/null
+  else printf 'pid: -\nname: (being taken)\n'; fi
+}
+
 env_owner() {   # env_owner <name> -> owner record of a LIVE lease, else clears it
   local d; d=$(env_dir "$1")
   [ -d "$d" ] || return 1
-  local pid="" exp; [ -f "$d/owner" ] && pid=$(sed -n 's/^pid: //p' "$d/owner" 2>/dev/null | head -1)
-  case "$pid" in
-    *:*)   # held here for a peer, whose pid this machine cannot see: it lives
-           # while the peer's relay keeps renewing it
-      exp=""; [ -f "$d/owner" ] && exp=$(sed -n 's/^expires: //p' "$d/owner" 2>/dev/null | head -1 | tr -dc 0-9)
-      if [ -z "$exp" ] || [ "$exp" -le "$(now_e)" ]; then
-        rm -rf "$d" 2>/dev/null
-        return 1
-      fi ;;
-    '')
-      if lease_initialising "$d"; then printf 'pid: -\nname: (being taken)\n'; return 0; fi
-      rm -rf "$d" 2>/dev/null
-      return 1 ;;
-    *)
-      if ! pid_alive "$pid"; then
-        rm -rf "$d" 2>/dev/null
-        return 1
-      fi ;;
-  esac
-  cat "$d/owner" 2>/dev/null
+  lease_dead "$d" && lease_drop "$d" && return 1
+  lease_record "$d"
 }
 
 env_i_hold() {   # env_i_hold <name>
@@ -1673,16 +1688,8 @@ env_free_mine() {   # every lease this session holds — called on session end
 
 vault_owner() {   # -> the owner record of a LIVE lease, or nothing
   [ -d "$VLEASE" ] || return 1
-  local pid=""
-  [ -f "$VLEASE/owner" ] && pid=$(sed -n 's/^pid: //p' "$VLEASE/owner" 2>/dev/null | head -1)
-  if [ -z "$pid" ] && lease_initialising "$VLEASE"; then
-    printf 'pid: -\nname: (being taken)\n'; return 0
-  fi
-  if [ -z "$pid" ] || ! pid_alive "$pid"; then
-    rm -rf "$VLEASE" 2>/dev/null
-    return 1
-  fi
-  cat "$VLEASE/owner" 2>/dev/null
+  lease_dead "$VLEASE" && lease_drop "$VLEASE" && return 1
+  lease_record "$VLEASE"
 }
 
 vault_owner_field() { vault_owner 2>/dev/null | sed -n "s/^$1: //p" | head -1; }
@@ -1732,15 +1739,18 @@ cmd_vault() {
       file=${1:-}
       me=$(working_file) || return 1
       mypid=$(get_field "$me" pid); name=$(name_of "$me")
+      board_lock || { board_unlock; board_busy; return 1; }   # as env take
       vault_owner >/dev/null 2>&1      # clears a lease whose owner has died
       if mkdir "$VLEASE" 2>/dev/null; then
         printf 'pid: %s\nname: %s\nfile: %s\nsince: %s\n' \
           "$mypid" "${name:--}" "${file:--}" "$(now_h)" > "$VLEASE/owner"
+        board_unlock
         cmd_note "took the vault lease${file:+ for $file}"
         printf 'vault lease taken%s.\n' "${file:+ for $file}"
         printf 'Release it the moment the file is re-encrypted and committed:  agentboard vault free\n'
         return 0
       fi
+      board_unlock
       vault_i_hold && { printf 'you already hold the vault lease.\n'; return 0; }
       { printf 'vault lease is HELD:\n'; vault_owner | sed 's/^/  /'
         printf 'Wait for it, or ask that agent:  agentboard tell <name> "..."\n'; } >&2
@@ -1853,13 +1863,16 @@ cmd__env_hub() {   # the hub's side of a peer's lease: take | free | sync
       printf '%s' "$owner" | grep -Eq '^[a-z][a-z0-9_-]{0,31}:[0-9]+$' || return 2
       case "$secs" in ''|*[!0-9]*) return 2 ;; esac
       d=$(env_dir "$name")
+      board_lock || { board_unlock; return 1; }   # as env take (lease_drop)
       env_owner "$name" >/dev/null 2>&1
       mkdir -p "$ENVLEASES" 2>/dev/null
       if mkdir "$d" 2>/dev/null; then
         printf 'pid: %s\nname: %s\nfor: %s\nsince: %s\ntaken: %s\nexpires: %s\n' \
           "$owner" "$who" "$what" "$(now_h)" "$now" "$((now + secs))" > "$d/owner"
+        board_unlock
         return 0
       fi
+      board_unlock
       cur=$(sed -n 's/^pid: //p' "$d/owner" 2>/dev/null | head -1)
       if [ "$cur" = "$owner" ]; then
         sed -i.bak "s/^expires: .*/expires: $((now + secs))/" "$d/owner"; rm -f "$d/owner.bak"
@@ -1913,11 +1926,15 @@ cmd_env() {
       done
       me=$(working_file) || return 1
       mypid=$(get_field "$me" pid); who=$(name_of "$me")
+      # The check for a dead owner, the mkdir and the owner record go under the
+      # board lock, so nothing can clear the lease between them (lease_drop).
+      board_lock || { board_unlock; board_busy; return 1; }
       env_owner "$name" >/dev/null 2>&1      # clears a lease whose owner has died
       mkdir -p "$ENVLEASES" 2>/dev/null
       if mkdir "$(env_dir "$name")" 2>/dev/null; then
         printf 'pid: %s\nname: %s\nfor: %s\nsince: %s\n' \
           "$mypid" "${who:--}" "${what:--}" "$(now_h)" > "$(env_dir "$name")/owner"
+        board_unlock
         env_take_on_hub "$name" "$mypid" "${who:--}" "${what:--}" || {
           rm -rf "$(env_dir "$name")"; return 1; }
         cmd_note "took the $name dev env${what:+ for $what}"
@@ -1925,6 +1942,7 @@ cmd_env() {
         printf 'Free it as soon as you are done testing:  agentboard env free %s\n' "$name"
         return 0
       fi
+      board_unlock
       env_i_hold "$name" && { printf 'you already hold %s.\n' "$name"; return 0; }
       { printf '%s is IN USE:\n' "$name"; env_owner "$name" | sed 's/^/  /'
         printf 'Wait, test somewhere else, or ask:  agentboard tell <name> "..."\n'; } >&2
