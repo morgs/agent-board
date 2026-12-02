@@ -175,7 +175,8 @@ is_agent_comm() {   # is_agent_comm <pid>: is that process a coding agent?
 agent_pid() {
   local pid=$$ i=0 f
   if in_sandbox; then   # the tree stops at the sandbox: the session file knows the pid
-    f=$(find_file) && get_field "$f" pid
+    f=$(find_file) || return 1
+    get_field "$f" pid
     return 0
   fi
   while [ "${pid:-0}" -gt 1 ] && [ "$i" -lt 15 ]; do
@@ -349,15 +350,23 @@ find_file() {
 # claim. Without it, the pane, when exactly one live session sits in it. Two
 # files, or none: no session, and the caller says so. Never a guess.
 find_file_sandbox() {
-  local f hit="" n=0 pane
+  local f hit="" n=0 pane st
   if [ -n "${CODEX_THREAD_ID:-}" ]; then
-    for f in "$SESS"/*.md; do
-      [ -e "$f" ] || continue
-      [ "$(get_field "$f" session)" = "$CODEX_THREAD_ID" ] || continue
-      session_ok "$f" || continue
-      hit=$f; n=$((n+1))
+    # A resumed thread can leave its old DONE file beside the ACTIVE one: the
+    # ACTIVE one is the session. A DONE one alone is a session that signed off
+    # and is about to work again (revive).
+    for st in ACTIVE DONE; do
+      hit=""; n=0
+      for f in "$SESS"/*.md; do
+        [ -e "$f" ] || continue
+        [ "$(get_field "$f" session)" = "$CODEX_THREAD_ID" ] || continue
+        [ "$(get_field "$f" status)" = "$st" ] || continue
+        session_ok "$f" || continue
+        hit=$f; n=$((n+1))
+      done
+      [ "$n" = 1 ] && { printf '%s' "$hit"; return 0; }
+      [ "$n" = 0 ] || return 1
     done
-    [ "$n" = 1 ] && { printf '%s' "$hit"; return 0; }
     return 1
   fi
   pane=${HERDR_PANE_ID:-${TMUX_PANE:-}}; pane=${pane//[$' \t\r\n']/}
@@ -1381,6 +1390,14 @@ env_ok_name() {   # a name that is safe as a path segment and as a word in a reg
   printf '%s' "$1" | grep -Eq '^[a-z][a-z0-9_-]{0,31}$'
 }
 
+# A lease is a directory first and has its owner a moment later (take). A check in
+# between must not take that for a dead owner and remove it: a second taker would
+# then get the same lease. A directory with no owner for a minute is a take that
+# died part-way.
+lease_initialising() {   # lease_initialising <dir>
+  [ -n "$(find "$1" -maxdepth 0 -mmin -1 2>/dev/null)" ]
+}
+
 env_owner() {   # env_owner <name> -> owner record of a LIVE lease, else clears it
   local d; d=$(env_dir "$1")
   [ -d "$d" ] || return 1
@@ -1393,8 +1410,12 @@ env_owner() {   # env_owner <name> -> owner record of a LIVE lease, else clears 
         rm -rf "$d" 2>/dev/null
         return 1
       fi ;;
+    '')
+      if lease_initialising "$d"; then printf 'pid: -\nname: (being taken)\n'; return 0; fi
+      rm -rf "$d" 2>/dev/null
+      return 1 ;;
     *)
-      if [ -z "$pid" ] || ! pid_alive "$pid"; then
+      if ! pid_alive "$pid"; then
         rm -rf "$d" 2>/dev/null
         return 1
       fi ;;
@@ -1654,6 +1675,9 @@ vault_owner() {   # -> the owner record of a LIVE lease, or nothing
   [ -d "$VLEASE" ] || return 1
   local pid=""
   [ -f "$VLEASE/owner" ] && pid=$(sed -n 's/^pid: //p' "$VLEASE/owner" 2>/dev/null | head -1)
+  if [ -z "$pid" ] && lease_initialising "$VLEASE"; then
+    printf 'pid: -\nname: (being taken)\n'; return 0
+  fi
   if [ -z "$pid" ] || ! pid_alive "$pid"; then
     rm -rf "$VLEASE" 2>/dev/null
     return 1
@@ -3093,6 +3117,9 @@ poke_later() {   # poke_later <pid> — keeps the first time, so the TTL runs fr
 }
 
 cmd__repoke() {
+  # The poke command cannot see a pane from in there and would fail, and a
+  # failure drops the entry: the queue waits for a tick outside.
+  in_sandbox && return 0
   [ -d "$POKES" ] || return 0
   local pcmd f pid since try st name sock now rc
   pcmd=$(poke_cmd); now=$(now_e)
@@ -4213,8 +4240,8 @@ cmd_sweep() {
   local nowe; nowe=$(now_e)
   # Every rule below drops what belongs to a pid that is gone, and in the sandbox
   # every pid looks gone. The next sweep outside does the work.
-  in_sandbox && return 0
   SW_S=0; SW_M=0; SW_R=0; SW_W=0; SW_L=0; SW_F=0
+  in_sandbox && return 0
   # Session ends that waited for the board lock (defer_end). One of a process
   # that is gone has nothing left to do: its leases go with the pid.
   local epid
@@ -4407,6 +4434,10 @@ cmd_watch() {
 cmd_sweep_report() {
   local rc=0
   AB_RICH=1; setup_colour
+  if in_sandbox; then
+    printf 'Sweep skipped: this runs in a sandbox that cannot see which agents are alive. The next sweep outside does it.\n'
+    return 0
+  fi
   cmd_sweep || rc=$?
   if [ $(( SW_S + SW_M + SW_R + SW_W + SW_L )) -eq 0 ]; then
     [ "$rc" = 0 ] && printf 'Nothing to sweep — the board is already telling the truth.\n'
@@ -4801,13 +4832,17 @@ whole_tree_op() {
 # --- allow-edit: the user's yes, for an agent whose hooks cannot ask ----------
 # One use per path: the next edit of that path passes the overlap gate, and the
 # grant is spent. It never passes the vault gate, which is not a question.
-allow_edit_file() { local p; p=$(agent_pid); printf '%s/allow-edit.%s' "$LOCKS" "$p"; }
+# No agent pid, no grant: a file named allow-edit. would belong to nobody.
+allow_edit_file() {
+  local p; p=$(agent_pid) && [ -n "$p" ] || return 1
+  printf '%s/allow-edit.%s' "$LOCKS" "$p"
+}
 
 # Taking and adding a grant hold an flock on <file>.lock, so two hooks of one
 # session that race for the same grant cannot both spend it. A grant counts as
 # spent only once the rewritten file is in place.
 allow_edit_take() {   # allow_edit_take <abs path>: 0 and spent if granted
-  local f; f=$(allow_edit_file)
+  local f; f=$(allow_edit_file) || return 1
   [ -f "$f" ] || return 1
   F=$f P=$1 AB_PY_OK=1 python3 -c '
 import fcntl, os, sys
@@ -4830,7 +4865,8 @@ sys.exit(0)' 2>/dev/null
 }
 
 allow_edit_add() {   # allow_edit_add <abs path>
-  F=$(allow_edit_file) P=$1 python3 -c '
+  local f; f=$(allow_edit_file) || return 1
+  F=$f P=$1 python3 -c '
 import fcntl, os
 f, p = os.environ["F"], os.environ["P"]
 with open(f + ".lock", "a") as lk:
@@ -5536,7 +5572,7 @@ hook_end() {
   env_free_mine >/dev/null 2>&1
   cmd_done
   board_unlock
-  rm -f "$(allow_edit_file)"
+  local aef; aef=$(allow_edit_file) && rm -f "$aef"
   [ "$AB_HOST" = codex ] || cmd_sweep
   exit 0
 }

@@ -45,14 +45,15 @@ POKE=$AGENT_BOARD_DIR/poke.sh
 printf '#!/bin/sh\necho "$@" >> %s/poked\n' "$AGENT_BOARD_DIR" > "$POKE"; chmod +x "$POKE"
 
 msgs() { find "$AGENT_BOARD_DIR/messages" -name '*.md' 2>/dev/null | wc -l | tr -d ' '; }
-phantoms() { ls "$AGENT_BOARD_DIR/sessions" | grep -cE '^[0-9]{1,3}\.md$'; }
+sessions() { ls "$AGENT_BOARD_DIR/sessions" | sort | tr '\n' ' '; }
 
 run_mode() {   # run_mode <label> <runner...>
   local label=$1; shift
   local -a R=("$@")
-  local out rc n0 f
+  local out rc n0 f before
   echo
   echo "$label"
+  before=$(sessions)
 
   out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" tell metrics "ping $label" 2>&1); rc=$?
   check 'tell by name exits 0' "$rc" 0
@@ -121,9 +122,36 @@ EOF
   [ -f "$AGENT_BOARD_DIR/pokes/$PEER" ] && ok 'the queue entry is there' || bad 'the queue entry is there'
   [ -e "$AGENT_BOARD_DIR/poked" ] && bad 'the poke command did not run' || ok 'the poke command did not run'
 
-  CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" sweep >/dev/null 2>&1
+  # A retry tick in the sandbox would fail to poke and drop the entry: it waits.
+  CODEX_THREAD_ID=codex-thread-1 AGENT_BOARD_POKE_CMD=/bin/false "${R[@]}" "$AB" _repoke >/dev/null 2>&1
+  [ -f "$AGENT_BOARD_DIR/pokes/$PEER" ] && ok 'a sandboxed retry tick leaves the queue alone' \
+    || bad 'a sandboxed retry tick leaves the queue alone'
+
+  # A resumed thread with its old DONE file beside the ACTIVE one: the ACTIVE one.
+  sed 's/^status: .*/status: DONE/' "$AGENT_BOARD_DIR/sessions/$ME.md" > "$AGENT_BOARD_DIR/sessions/99999.md"
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" tell metrics "resumed $label" 2>&1); rc=$?
+  check 'DONE beside ACTIVE for one thread: tell exits 0' "$rc" 0
+  f=$(grep -l "resumed $label" "$AGENT_BOARD_DIR"/messages/*.md 2>/dev/null | head -1)
+  has 'and sends from the ACTIVE session' "$(cat "${f:-/dev/null}")" "from_pid: $ME"
+  rm -f "$AGENT_BOARD_DIR/sessions/99999.md"
+
+  # allow-edit with no session of its own records nothing.
+  out=$("${R[@]}" "$AB" allow-edit "$AGENT_BOARD_DIR" 2>&1); rc=$?
+  check 'allow-edit with no session fails' "$rc" 1
+  [ -e "$AGENT_BOARD_DIR/locks/allow-edit." ] && bad 'no pid-less grant file' || ok 'no pid-less grant file'
+
+  # A lease being taken (directory made, owner not yet written) is held.
+  mkdir -p "$AGENT_BOARD_DIR/locks/env/midtake.lease"
+  CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" env status >/dev/null 2>&1
+  [ -d "$AGENT_BOARD_DIR/locks/env/midtake.lease" ] && ok 'a lease being taken survives a status check' \
+    || bad 'a lease being taken survives a status check'
+  rmdir "$AGENT_BOARD_DIR/locks/env/midtake.lease" 2>/dev/null
+
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" sweep 2>&1); rc=$?
+  check 'sweep exits 0' "$rc" 0
+  has   'and says it skipped' "$out" 'skipped'
   CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" board >/dev/null 2>&1
-  check 'no phantom session for the sandbox pid' "$(phantoms)" 0
+  check 'no session file was added (no phantom)' "$(sessions)" "$before"
   [ -f "$AGENT_BOARD_DIR/sessions/$PEER.md" ] && ok 'the peer session survives' || bad 'the peer session survives'
   [ -f "$AGENT_BOARD_DIR/sessions/$ME.md" ]   && ok 'my session survives'       || bad 'my session survives'
   [ -f "$LEASE/owner" ] && ok 'the lease survives'        || bad 'the lease survives'
