@@ -1546,6 +1546,9 @@ genuinely alive — check with `ps -p <pid>`.
                                            # the Stop hook's repair
     ~/agent-board/test/worktrees-clean.sh  # worktrees --clean and --dry-run
     ~/agent-board/test/stacked-merge.sh    # the stacked-PR merge gate, fake gh
+    ~/agent-board/test/sandbox-pidns.sh    # a Codex sandbox's own PID namespace:
+                                           # liveness, own session, no phantom,
+                                           # no sweep, loud failure (Linux)
 
 All of them build their own throwaway git repos and fake agents in a throwaway
 `AGENT_BOARD_DIR`, so they neither read nor write the live board or the real

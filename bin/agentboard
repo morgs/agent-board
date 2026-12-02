@@ -2098,8 +2098,10 @@ cmd_claim() {
   # phantom that takes a person and that no later command finds again. The
   # session start hook runs outside and has made the claim already.
   if in_sandbox; then
-    find_file >/dev/null && return 0
-    sandbox_no_session; return 1
+    find_file >/dev/null || { sandbox_no_session; return 1; }
+    [ -n "$pid$agent$session$cwd$scope$name" ] && \
+      printf 'agentboard: claim runs in a sandbox: this session is already on the board, and the options were not applied. Run it outside the sandbox to change them.\n' >&2
+    return 0
   fi
   [ -n "$pid" ] || pid=$(agent_pid)
   [ -n "$cwd" ] || cwd=$PWD

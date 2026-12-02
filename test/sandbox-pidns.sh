@@ -9,6 +9,8 @@
 # (AGENT_BOARD_HOST_PIDNS), and once in a real PID namespace via unshare, where
 # that is allowed. Runs against a throwaway AGENT_BOARD_DIR.
 set -uo pipefail
+# The PID namespace check reads /proc; with no /proc (macOS) there is nothing to test.
+[ -r /proc/self/ns/pid ] || { echo 'skipped: no /proc/self/ns/pid on this system'; exit 0; }
 AB=${AB:-$HOME/agent-board/bin/agentboard}
 export AGENT_BOARD_DIR
 AGENT_BOARD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentboard-sbx.XXXXXX")
@@ -81,6 +83,36 @@ run_mode() {   # run_mode <label> <runner...>
   out=$(HERDR_PANE_ID=w9:pT1 "${R[@]}" "$AB" tell metrics "pane $label" 2>&1); rc=$?
   check 'with no thread id, the pane finds the session' "$rc" 0
 
+  # The other way: the peer writes from outside, the Codex agent reads in the sandbox.
+  cat > "$AGENT_BOARD_DIR/messages/$(date +%s).$PEER.$RANDOM.md" <<EOF
+from_pid: $PEER
+from_name: metrics
+from_agent: claude
+to: $ME
+repo: $HOME/work/infra
+epoch: $(date +%s)
+time: $(date +%Y-%m-%dT%H:%M:%S%z)
+
+reply $label
+EOF
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" inbox 2>&1)
+  has   'inbox in the sandbox shows the reply' "$out" "reply $label"
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" inbox 2>&1)
+  hasnt 'and only once' "$out" "reply $label"
+  has   'the board in the sandbox lists the peer' \
+        "$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" board 2>&1)" 'metrics'
+
+  # claim with options cannot apply them from in there, and says so.
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" claim --scope 'x' 2>&1); rc=$?
+  check 'claim with options exits 0' "$rc" 0
+  has   'and says the options were not applied' "$out" 'not applied'
+
+  # A session marked DONE that sends is made ACTIVE again, as outside.
+  sed -i 's/^status: .*/status: DONE/' "$AGENT_BOARD_DIR/sessions/$ME.md"
+  out=$(CODEX_THREAD_ID=codex-thread-1 "${R[@]}" "$AB" tell metrics "back $label" 2>&1); rc=$?
+  check 'a DONE session can send' "$rc" 0
+  has   'and is ACTIVE again' "$(grep '^status:' "$AGENT_BOARD_DIR/sessions/$ME.md")" ACTIVE
+
   # The poke command reads the target's pane from /proc/<pid>, which the sandbox
   # hides: the poke is queued for the next tick outside instead.
   rm -rf "$AGENT_BOARD_DIR/pokes" "$AGENT_BOARD_DIR/poked"
@@ -113,7 +145,7 @@ fi
 
 # The sandbox itself, when Codex is installed: bubblewrap with its own PID
 # namespace, writing only to the board.
-if command -v codex >/dev/null 2>&1 \
+if [ "$(uname -s)" = Linux ] && command -v codex >/dev/null 2>&1 \
    && codex sandbox -c sandbox_mode=workspace-write true >/dev/null 2>&1; then
   run_mode 'Codex workspace-write sandbox' codex sandbox \
     -c sandbox_mode=workspace-write \
