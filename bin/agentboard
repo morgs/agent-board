@@ -20,7 +20,7 @@
 #   agentboard release              finished — the checkout is free again
 #   agentboard paths                files I am sitting on, and anyone overlapping
 #   agentboard editing <path>...    declare a file as mine (agents without hooks)
-#   agentboard worktrees            worktrees whose branch is merged (safe to remove)
+#   agentboard worktrees            worktrees and local branches that are merged (safe to remove)
 #   agentboard worktrees --clean    run that printed cleanup for each MERGED-and-clean one
 #   agentboard worktrees --dry-run  print what --clean would do, and do nothing
 #   agentboard workspace            which repos here are worked which way
@@ -62,6 +62,7 @@
 # Messages — agents talking to each other, not just posting status:
 #   agentboard say  "..."           broadcast to every live agent
 #   agentboard tell <name|pid> "..."  message one agent
+#   agentboard tell <name> --wait [--timeout 540] "..."  and print its reply (Codex)
 #   agentboard inbox [--peek]       messages for me; marks them read
 #   agentboard msgs  [--all]        recent traffic, everyone's
 #
@@ -2400,6 +2401,7 @@ cmd_release() {
 # --- check: the one thing worth injecting ---------------------------------
 cmd_check() {
   local dir=${1:-$PWD} repo policy me mypid=""
+  coordinator_warn
   env_report
   repo=$(repo_of "$dir")
   [ -n "$repo" ] || { printf 'not in a git repo — the board has nothing to say here.\n'; return 0; }
@@ -2665,8 +2667,29 @@ def merged_pr(main, br):
     """A squash merge, a cherry-pick or a merge into another branch (19.0-dev)
     leaves no ancestry for `git branch --merged` to see; GitHub still knows."""
     prs = gh(main, "pr", "list", "--head", br, "--state", "merged",
-             "--json", "number,baseRefName", "--limit", "1")
+             "--json", "number,baseRefName,headRefOid", "--limit", "1")
     return prs[0] if prs else None
+
+def tip(main, br):
+    return git("-C", main, "rev-parse", "--verify", "--quiet", "refs/heads/" + br).stdout.strip()
+
+def is_ancestor(main, a, b):
+    return bool(a and b) and git("-C", main, "merge-base", "--is-ancestor", a, b).returncode == 0
+
+def beyond_pr(main, br, pr):
+    """Why -D is not safe on the PR's word, or "". `--head <name>` matches by name
+    only: a branch name used again after its PR merged carries new commits the PR
+    never saw, and -D would drop them."""
+    head = (pr or {}).get("headRefOid") or ""
+    t = tip(main, br)
+    if head and (t == head or is_ancestor(main, t, head)):
+        return ""
+    # Rebased after the merge: other commits, the same patches. Nothing to lose.
+    if cherry_picked(main, br):
+        return ""
+    if not head:
+        return "GitHub did not give the PR's head commit"
+    return "it has commits beyond the head of PR #%s" % pr["number"]
 
 def cherry_picked(main, br):
     """Commits landed on the base by cherry-pick, with no PR: `git cherry` marks a
@@ -2679,23 +2702,39 @@ def cherry_picked(main, br):
     marks = [l[:1] for l in r.stdout.splitlines() if l.strip()]
     return r.returncode == 0 and bool(marks) and set(marks) == {"-"}
 
-def is_dirty(path):
-    return bool(git("-C", path, "status", "--porcelain").stdout.strip())
-
 # `git worktree remove` without --force still deletes ignored files, and a local DB
 # copy or an .env is usually ignored. Only caches that rebuild themselves may go.
+# .http_cache: requests-cache (bridgeflow). .terraform: providers and modules that
+# `terraform init` fetches again; the state lives outside it.
 CACHES = {"__pycache__", "node_modules", ".pytest_cache", ".mypy_cache",
           ".ruff_cache", ".tox", ".venv", "venv", ".DS_Store", ".eslintcache",
-          ".next", ".parcel-cache"}
+          ".next", ".parcel-cache", ".http_cache", ".terraform"}
+
+def is_cache(p):
+    p = p.rstrip("/")
+    return any(x in CACHES for x in p.split("/")) or p.endswith((".pyc", ".pyo"))
+
+def untracked_caches(path):
+    """Untracked (not ignored) cache directories: on a branch from before the
+    .gitignore line they show as `??`, and plain `git worktree remove` refuses
+    them. Only these are removed first, by name; any other untracked file is work."""
+    out = git("-C", path, "status", "--porcelain").stdout
+    return [l[3:] for l in out.splitlines() if l.startswith("?? ") and is_cache(l[3:])]
+
+def is_dirty(path):
+    out = git("-C", path, "status", "--porcelain").stdout
+    return any(not (l.startswith("?? ") and is_cache(l[3:])) for l in out.splitlines() if l.strip())
 def ignored_keep(path):
-    out = git("-C", path, "status", "--porcelain", "--ignored").stdout
+    # =matching names the ignored path itself: plain --ignored folds a directory
+    # that holds nothing but ignored files into that directory (env/, not
+    # env/.terraform/), and the cache test then sees no cache.
+    out = git("-C", path, "status", "--porcelain", "--ignored=matching").stdout
     keep = []
     for l in out.splitlines():
         if not l.startswith("!! "):
             continue
         p = l[3:].rstrip("/")
-        parts = p.split("/")
-        if any(x in CACHES for x in parts) or p.endswith((".pyc", ".pyo")):
+        if is_cache(p):
             continue
         keep.append(p)
     return keep
@@ -2721,6 +2760,10 @@ def remote_verdict(main, br):
         return False, "origin/%s is left: open PR %s is based on it" % (
             br, ", ".join("#%s" % u["number"] for u in ups))
     return True, ""
+
+home = os.path.expanduser("~")
+def short(p):
+    return p.replace(home, "~", 1) if p.startswith(home) else p
 
 live = {d.strip() for d in os.environ["LIVE"].splitlines() if d.strip()}
 only = os.environ["ONLY"].rstrip("/")
@@ -2757,7 +2800,8 @@ for i, t in enumerate(trees):
     br = t["branch"] or "(detached)"
     mine = mode != "report" and path == self_repo
     if mode != "report" and (here == path or here.startswith(path + "/")):
-        rows.append((path, br, "you are standing in it — cd %s and run it again" % main, None))
+        rows.append((path, br, "you are standing in it: cd out of %s first (cd %s), then run it again"
+                     % (short(path), short(main)), None))
     elif path in live and not mine:
         rows.append((path, br, "an agent is working here", None))
     elif os.path.dirname(path) != ours:
@@ -2772,7 +2816,10 @@ for i, t in enumerate(trees):
             rows.append((path, br, "MERGED and clean -> " + cleanup(main, path, br, "-d"), "-d"))
     elif br != "(detached)" and (pr := merged_pr(main, br)):
         how = "MERGED via PR #%s into %s" % (pr["number"], pr["baseRefName"])
-        if is_dirty(path):
+        why = beyond_pr(main, br, pr)
+        if why:
+            rows.append((path, br, how + " BUT " + why + " — look before removing", None))
+        elif is_dirty(path):
             rows.append((path, br, how + " BUT the tree is dirty — look before removing", None))
         else:
             # -D, because git sees no ancestry; the merged PR is the proof.
@@ -2786,22 +2833,118 @@ for i, t in enumerate(trees):
     else:
         rows.append((path, br, "branch not merged into %s yet" % base, None))
 
-home = os.path.expanduser("~")
-def short(p):
-    return p.replace(home, "~", 1) if p.startswith(home) else p
+# Local branches with no worktree: a branch left after its worktree was removed by
+# hand, or one made in the main checkout and merged since. Only merged ones are
+# listed; an unmerged branch is work and is not this command's business.
+def branch_rows():
+    """Each row: (branch, note, flag, steps, remote delete?, why the remote stays).
+    flag is "-d"/"-D" when --clean may act, None when the line is only a skip."""
+    if only or not main:
+        return []
+    held = {t["branch"] for t in trees if t["branch"]}
+    base_tips = {tip(main, base),
+                 git("-C", main, "rev-parse", "--verify", "--quiet", "origin/" + base).stdout.strip()}
+    refs = git("-C", main, "for-each-ref", "refs/heads",
+               "--format=%(refname:short)\t%(objectname)").stdout
+    cands = []
+    for l in refs.splitlines():
+        br, _, sha = l.partition("\t")
+        if not br or br == base or br in held:
+            continue
+        if br in merged and sha in base_tips:
+            continue                  # no commits of its own yet: made, not merged
+        cands.append((br, sha))
+    if not cands:
+        return []
+    r = git("-C", main, "ls-remote", "--heads", "origin")
+    remote_ok = r.returncode == 0
+    remote = {}
+    for l in r.stdout.splitlines():
+        sha, _, ref = l.partition("\t")
+        if ref.startswith("refs/heads/"):
+            remote[ref[len("refs/heads/"):]] = sha
+    # One call for the repo, not one per branch: a checkout can hold 200 branches.
+    # Newest first, so the first PR seen for a head name is its latest.
+    bulk = gh(main, "pr", "list", "--state", "merged", "--limit", "1000",
+              "--json", "number,baseRefName,headRefName,headRefOid")
+    open_bases, gh_open_ok = None, False
+    prs = {}
+    for p in bulk or []:
+        prs.setdefault(p.get("headRefName"), p)
+    out = []
+    for br, sha in cands:
+        pr = prs.get(br)
+        if br in merged:
+            flag, how = "-d", "MERGED into %s" % base
+        elif pr:
+            how = "MERGED via PR #%s into %s" % (pr["number"], pr["baseRefName"])
+            why = beyond_pr(main, br, pr)
+            if why:
+                out.append((br, how + " BUT " + why + " — look before deleting", None, [], False, ""))
+                continue
+            flag = "-D"               # git sees no ancestry; the merged PR is the proof
+        elif cherry_picked(main, br):
+            flag, how = "-D", "MERGED by cherry-pick: every commit is already on %s" % base
+        else:
+            continue
+        steps = ["git -C %s branch %s %s" % (main, flag, br)]
+        rdel, rwhy = False, ""
+        rsha = remote.get(br)
+        if not remote_ok:
+            rwhy = "origin could not be read, so origin/%s is left" % br
+        elif rsha is None:
+            rwhy = "not on origin"
+        elif not pr:
+            # Merged, still on origin, and no PR ever had it as its head: a
+            # long-lived line such as 19.0-dev, staging or a dev box branch looks
+            # the same. Both copies stay.
+            out.append((br, how + (", but origin/%s is still there and %s — left"
+                        % (br, "GitHub could not be asked" if bulk is None
+                           else "no merged PR names it (a long-lived branch?)")),
+                        None, [], False, ""))
+            continue
+        elif not (rsha == pr.get("headRefOid") or is_ancestor(main, rsha, pr.get("headRefOid"))
+                  or is_ancestor(main, rsha, "origin/" + base)):
+            rwhy = "origin/%s is left: it has moved past the head of PR #%s" % (br, pr["number"])
+        else:
+            # remote_verdict's test, from one GitHub call for the whole repo: an
+            # ls-remote and a gh call per branch took minutes in a big checkout.
+            if open_bases is None:
+                ob = gh(main, "pr", "list", "--state", "open", "--limit", "1000",
+                        "--json", "number,baseRefName")
+                gh_open_ok, open_bases = ob is not None, {}
+                for o in ob or []:
+                    open_bases.setdefault(o.get("baseRefName"), []).append(o["number"])
+            if not gh_open_ok:
+                rwhy = "GitHub could not say whether an open PR is based on it, so origin/%s is left" % br
+            elif open_bases.get(br):
+                rwhy = "origin/%s is left: open PR %s is based on it" % (
+                    br, ", ".join("#%s" % n for n in open_bases[br]))
+            else:
+                rdel = True
+        if rdel:
+            steps.append("git -C %s push origin --delete %s" % (main, br))
+        out.append((br, how, flag, steps, rdel, rwhy))
+    return out
+
+brows = branch_rows()
 
 if mode == "report":
-    if not rows:
+    if not rows and not brows:
         if not only:
-            print("no worktrees besides the main checkout")
+            print("no worktrees besides the main checkout, and no merged branches")
     else:
         for path, br, note, _ in rows:
             print("  %s  [%s]  %s" % (short(path), br, note))
+        for br, note, flag, steps, _, rwhy in brows:
+            print("  branch %s (no worktree)  %s%s%s" % (
+                br, note, " -> " + " && ".join(steps) if flag else "",
+                "  (%s)" % rwhy if flag and rwhy else ""))
     sys.exit(0)
 
 # --clean / --dry-run: one line per worktree, and only the printed cleanup is run.
-if not rows:
-    print("no worktrees besides the main checkout")
+if not rows and not brows:
+    print("no worktrees besides the main checkout, and no merged branches")
     sys.exit(0)
 failed = False
 for path, br, note, flag in rows:
@@ -2815,7 +2958,10 @@ for path, br, note, flag in rows:
               % (item, ", ".join(keep[:3]), " …" if len(keep) > 3 else ""))
         continue
     rdel, rwhy = remote_verdict(main, br)
+    caches = untracked_caches(path)
     steps = ["git worktree remove %s" % path, "git -C %s branch %s %s" % (main, flag, br)]
+    if caches:
+        steps.insert(0, "rm -r " + " ".join(os.path.join(path, c.rstrip("/")) for c in caches))
     if rdel:
         steps.append("git -C %s push origin --delete %s" % (main, br))
     if mode == "dry":
@@ -2824,6 +2970,17 @@ for path, br, note, flag in rows:
         continue
     # As the printed && chain: stop at the first step that fails. No --force, and
     # never -D where the verdict said -d.
+    try:
+        for c in caches:
+            cp = os.path.join(path, c.rstrip("/"))
+            if os.path.isdir(cp) and not os.path.islink(cp):
+                shutil.rmtree(cp)
+            else:
+                os.remove(cp)
+    except OSError as e:
+        failed = True
+        print("skipped  %s  (could not remove the untracked cache: %s)" % (item, e))
+        continue
     r = git("-C", main, "worktree", "remove", path)
     if r.returncode != 0:
         failed = True
@@ -2846,6 +3003,31 @@ for path, br, note, flag in rows:
             continue
         done += ", origin/%s" % br
     print("removed  %s  (%s%s)" % (item, done, "; " + rwhy if rwhy else ""))
+
+for br, note, flag, steps, rdel, rwhy in brows:
+    item = "branch %s (no worktree)" % br
+    if flag is None:
+        print("skipped  %s  (%s)" % (item, note))
+        continue
+    if mode == "dry":
+        print("would delete  %s  %s%s" % (item, " && ".join(steps), "  (%s)" % rwhy if rwhy else ""))
+        continue
+    r = git("-C", main, "branch", flag, br)
+    if r.returncode != 0:
+        failed = True
+        print("skipped  %s  (git branch %s refused: %s)"
+              % (item, flag, " ".join(r.stderr.strip().splitlines()[-1:]) or "?"))
+        continue
+    done = "branch %s" % br
+    if rdel:
+        r = git("-C", main, "push", "origin", "--delete", br)
+        if r.returncode != 0:
+            failed = True
+            print("stopped  %s  (branch deleted, but the push to delete origin/%s failed: %s)"
+                  % (item, br, " ".join(r.stderr.strip().splitlines()[-1:])))
+            continue
+        done += ", origin/%s" % br
+    print("removed  %s  (%s%s)" % (item, done, "; " + rwhy if rwhy else ""))
 sys.exit(1 if failed else 0)
 PY
 }
@@ -2859,7 +3041,7 @@ cmd_worktrees() {   # cmd_worktrees [--clean|--dry-run] [dir]
       -h|--help)
         printf 'usage: agentboard worktrees [--clean [--dry-run]] [dir]\n'
         printf '  no flag    report each worktree and its verdict\n'
-        printf '  --clean    run the printed cleanup for each MERGED-and-clean worktree\n'
+        printf '  --clean    run the printed cleanup for each MERGED-and-clean worktree or branch\n'
         printf '  --dry-run  print what --clean would do, and do nothing\n'
         return 0 ;;
       -*) printf 'unknown flag: %s\n' "$1" >&2; return 1 ;;
@@ -3415,8 +3597,22 @@ poke_target() {   # poke_target <pid> <name>
 
 cmd_tell() {
   local target=${1:-}; shift 2>/dev/null
-  [ -n "$target" ] && [ $# -gt 0 ] || { printf 'usage: agentboard tell <name|pid> "message"\n' >&2; return 1; }
-  local to; to=$(resolve_target "$target") || return 1
+  local wait=0 timeout=540
+  # Flags only between the target and the text: a message may itself say --wait.
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wait) wait=1; shift ;;
+      --timeout) wait=1; timeout=${2:-}; shift 2 2>/dev/null || shift ;;
+      --timeout=*) wait=1; timeout=${1#--timeout=}; shift ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$target" ] && [ $# -gt 0 ] || { printf 'usage: agentboard tell <name|pid> [--wait [--timeout <secs>]] "message"\n' >&2; return 1; }
+  case "$timeout" in ''|*[!0-9]*) printf 'agentboard: --timeout takes a number of seconds\n' >&2; return 1 ;; esac
+  local coord=0; is_coordinator "$target" && coord=1
+  local to; to=$(resolve_target "$target") || { [ "$coord" = 1 ] && coordinator_warn; return 1; }
+  # What is in the box before the send: the reply is a file that was not.
+  local before=""; [ "$wait" = 1 ] && before=$(ls "$MSGS" 2>/dev/null)
   # A "sent" for a message that was never written is the one failure this must
   # not have: the sender stops waiting and the recipient never hears.
   post_msg "$to" "$@" >/dev/null || { printf 'agentboard: NOT sent to %s. No message was written.\n' "$target" >&2; return 1; }
@@ -3425,15 +3621,57 @@ cmd_tell() {
     *@*)
       local iv; iv=$(peer_conf relay interval)
       printf 'sent to %s — the relay carries it on its next sync (within %ss), and wakes it there if it is idle and that machine sets poke in machines.local.\n' \
-        "$to" "${iv:-30}"
-      return 0 ;;
+        "$to" "${iv:-30}" ;;
+    *)
+      local canon=""
+      [ -f "$SESS/$to.md" ] && { canon=$(person_of "$SESS/$to.md"); \
+        [ -n "$canon" ] && canon="$canon · $(name_of "$SESS/$to.md")"; }
+      printf 'sent to %s (pid %s)\n' "${canon:-$target}" "$to"
+      local tname; tname=$(name_of "$SESS/$to.md" 2>/dev/null); tname=${tname:-$target}
+      poke_target "$to" "$tname" ;;
   esac
-  local canon=""
-  [ -f "$SESS/$to.md" ] && { canon=$(person_of "$SESS/$to.md"); \
-    [ -n "$canon" ] && canon="$canon · $(name_of "$SESS/$to.md")"; }
-  printf 'sent to %s (pid %s)\n' "${canon:-$target}" "$to"
-  local tname; tname=$(name_of "$SESS/$to.md" 2>/dev/null); tname=${tname:-$target}
-  poke_target "$to" "$tname"
+  [ "$coord" = 1 ] && coordinator_warn
+  [ "$wait" = 1 ] || return 0
+  tell_wait "$to" "$target" "$timeout" "$before" "$coord"
+}
+
+# For an agent that cannot be woken by a poke (Codex): stay in the command until
+# the reply lands, rather than end the turn and never see it.
+tell_wait() {   # tell_wait <resolved target> <as typed> <secs> <files before the send> <coordinator?>
+  local to=$1 typed=$2 secs=$3 before=$4 coord=$5 me mypid from_pid="" from_name="" origin="" f n end
+  me=$(find_file) || return 1
+  mypid=$(get_field "$me" pid)
+  case "$to" in
+    *@*) origin=${to##*@}
+         from_name=$(peer_rows | awk -F'\t' -v l="$origin" -v w="${to%@*}" -v lw="$(lc "${to%@*}")" \
+           '$1==l && ($4==w || tolower($3)==lw) {print $4; exit}') ;;
+    *)   from_pid=$to ;;
+  esac
+  printf 'waiting up to %ss for a reply from %s ...\n' "$secs" "$typed"
+  end=$(( $(now_e) + secs ))
+  while :; do
+    for f in "$MSGS"/*.md; do
+      [ -e "$f" ] || continue
+      n=$(basename "$f")
+      printf '%s\n' "$before" | grep -qxF "$n" && continue
+      if [ -n "$origin" ]; then
+        [ "$(get_field "$f" origin)" = "$origin" ] || continue
+        [ "$(get_field "$f" from_name)" = "$from_name" ] || continue
+      else
+        [ -z "$(get_field "$f" origin)" ] && [ "$(get_field "$f" from_pid)" = "$from_pid" ] || continue
+      fi
+      case "$(get_field "$f" to)" in "$mypid"|'*') ;; *) continue ;; esac
+      render_msg "$f"
+      # Shown here, so not again at the next Stop.
+      [ -n "$mypid" ] && [ ! -d "$READ/$mypid" ] && printf '%s\n' "$n" >> "$READ/$mypid"
+      return 0
+    done
+    [ "$(now_e)" -ge "$end" ] && break
+    sleep "${AGENT_BOARD_WAIT_POLL:-3}"
+  done
+  printf 'no reply from %s in %ss. The message is on the board; `agentboard inbox` shows a later reply.\n' "$typed" "$secs"
+  [ "$coord" = 1 ] && coordinator_warn
+  return 124
 }
 
 # Messages for me that I have not been shown yet.
@@ -3510,6 +3748,122 @@ cmd_msgs() {
   return 0
 }
 
+
+# --- the coordinator -------------------------------------------------------
+# One session may run the queue: deploy turns, leases it re-takes, approval rows
+# relayed from the human. Agents wait on it, so when it is down they wait for
+# nothing. It is named in the workspace profile, one person in a [coordinator]
+# section (or AGENT_BOARD_COORDINATOR); with none named, none of this runs.
+#
+# Down is judged on what this board can see, and the state word is not part of
+# it: "shell" and "waiting" are Claude sessions with a live process mid-command.
+#   - it is not on the board: no live session here, and no row for it in a
+#     fresh peer mirror (a mirror that has stopped syncing shows no rows);
+#   - or it is not busy and mail to it has sat unanswered past a limit. A session
+#     out of usage keeps its process and stays "live", but takes no turn, so its
+#     liveness says nothing; the mail it does not answer does. Heartbeat age is
+#     not used: the coordinator sits idle for hours between turns by design, and
+#     the mirrors do not carry it.
+COORD_WAIT="${AGENT_BOARD_COORDINATOR_WAIT:-1800}"   # unanswered mail older than this = down
+coordinator() {
+  local c=${AGENT_BOARD_COORDINATOR:-}
+  [ -n "$c" ] || c=$(ws_list coordinator | head -1)
+  printf '%s' "$c"
+}
+coordinator_line() {   # coordinator_line <person> [why]
+  printf '%s is offline%s: do not wait on the queue, a lease or a row. Ask Morgan in this pane and run your own steps (deploys with the Amafu deploy skill).\n' \
+    "$1" "${2:+ ($2)}"
+}
+# coordinator_find <person> -> "local<TAB>pid<TAB>name<TAB>state" or
+# "<label><TAB>-<TAB>name<TAB>state", or nothing when it is not on the board.
+coordinator_find() {
+  local c lc f st pid
+  c=$1; lc=$(lc "$c")
+  for f in "$SESS"/*.md; do
+    [ -e "$f" ] || continue
+    [ "$(lc "$(person_of "$f")")" = "$lc" ] || continue
+    is_live "$f" || continue
+    pid=$(get_field "$f" pid); st=$(state_of "$f")
+    printf 'local\t%s\t%s\t%s\n' "$pid" "$(name_of "$f")" "${st:--}"
+    return 0
+  done
+  peer_rows | awk -F'\t' -v lc="$lc" 'tolower($3)==lc {print $1 "\t-\t" $4 "\t" $6; exit}'
+}
+coordinator_offline() {   # coordinator_offline [person] -> why on stdout; 0 when it is down
+  local c row where pid name st me
+  c=${1:-$(coordinator)}
+  [ -n "$c" ] || return 1
+  me=$(find_file 2>/dev/null) && [ "$(lc "$(person_of "$me")")" = "$(lc "$c")" ] && return 1
+  row=$(coordinator_find "$c")
+  if [ -z "$row" ]; then
+    printf 'not on the board'; return 0
+  fi
+  IFS=$'\t' read -r where pid name st <<< "$row"
+  [ "$st" = busy ] && return 1
+  MSGS="$MSGS" WHERE="$where" PID="$pid" NAME="$name" PERSON="$c" WAIT="$COORD_WAIT" \
+    NOW="$(now_e)" python3 - <<'PY'
+import os, sys, time
+d, where, pid = os.environ["MSGS"], os.environ["WHERE"], os.environ["PID"]
+names = {os.environ["NAME"].lower(), os.environ["PERSON"].lower()} - {"", "-"}
+wait, now = int(os.environ["WAIT"]), int(os.environ["NOW"])
+def head(path):
+    h = {}
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.rstrip("\n")
+                if not line:
+                    break
+                k, _, v = line.partition(": ")
+                h[k] = v
+    except OSError:
+        pass
+    return h
+last_from, to_it = 0, []
+for n in os.listdir(d) if os.path.isdir(d) else []:
+    if not n.endswith(".md"):
+        continue
+    h = head(os.path.join(d, n))
+    try:
+        ep = int(h.get("epoch", "0"))
+    except ValueError:
+        continue
+    to, origin = h.get("to", ""), h.get("origin", "")
+    if where == "local":
+        frm = not origin and h.get("from_pid") == pid
+        mine = to == pid
+    else:
+        frm = origin == where and h.get("from_name", "").lower() in names
+        who, _, lab = to.rpartition("@")
+        mine = lab == where and who.lower() in names
+    if frm:
+        last_from = max(last_from, ep)
+    elif mine:
+        to_it.append(ep)
+pending = [e for e in to_it if e > last_from]
+if pending and now - min(pending) > wait:
+    print("%d message(s) to it unanswered since %s" % (
+        len(pending), time.strftime("%H:%M", time.localtime(min(pending)))), end="")
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+coordinator_warn() {   # coordinator_warn [person]: the line, when it is down
+  local c why
+  c=${1:-$(coordinator)}
+  [ -n "$c" ] || return 0
+  why=$(coordinator_offline "$c") || return 0
+  coordinator_line "$c" "$why"
+}
+is_coordinator() {   # is_coordinator <target as typed: person, name, pid, with or without @label>
+  local c t row name pid
+  c=$(coordinator); [ -n "$c" ] || return 1
+  t=$(lc "${1%@*}")
+  [ "$t" = "$(lc "$c")" ] && return 0
+  row=$(coordinator_find "$c"); [ -n "$row" ] || return 1
+  IFS=$'\t' read -r _ pid name _ <<< "$row"
+  [ "$t" = "$(lc "$name")" ] || [ "$t" = "$pid" ]
+}
 
 # The masthead is for the human at the prompt and nobody else. `check` and the
 # SessionStart injection deliberately skip it.
