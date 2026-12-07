@@ -2836,6 +2836,26 @@ for i, t in enumerate(trees):
 # Local branches with no worktree: a branch left after its worktree was removed by
 # hand, or one made in the main checkout and merged since. Only merged ones are
 # listed; an unmerged branch is work and is not this command's business.
+first_parent = None
+def never_committed(br, sha):
+    """Made from the base and never committed to: its reflog holds only the
+    creation, and its tip is a commit of the base's own line (not one that came
+    in by a merge). Main has moved past it, so it reads as merged, but nobody has
+    worked on it yet; whoever made it is about to. Without a reflog, no verdict."""
+    global first_parent
+    r = git("-C", main, "reflog", "show", "--format=%gs", "refs/heads/" + br)
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode != 0 or len(lines) != 1 or not lines[0].startswith("branch: Created"):
+        return False
+    # One checked out from origin to review a PR was someone's work: not fresh.
+    if any(x in lines[0] for x in ("origin/", "refs/remotes/", "refs/pull/")):
+        return False
+    # Created from HEAD after committing on a detached HEAD has the same one-line
+    # reflog; its tip came into the base by a merge, so it is not on this line.
+    if first_parent is None:
+        first_parent = set(git("-C", main, "rev-list", "--first-parent", base).stdout.split())
+    return sha in first_parent
+
 def branch_rows():
     """Each row: (branch, note, flag, steps, remote delete?, why the remote stays).
     flag is "-d"/"-D" when --clean may act, None when the line is only a skip."""
@@ -2851,7 +2871,7 @@ def branch_rows():
         br, _, sha = l.partition("\t")
         if not br or br == base or br in held:
             continue
-        if br in merged and sha in base_tips:
+        if br in merged and (sha in base_tips or never_committed(br, sha)):
             continue                  # no commits of its own yet: made, not merged
         cands.append((br, sha))
     if not cands:
@@ -2868,12 +2888,20 @@ def branch_rows():
     bulk = gh(main, "pr", "list", "--state", "merged", "--limit", "1000",
               "--json", "number,baseRefName,headRefName,headRefOid")
     open_bases, gh_open_ok = None, False
-    prs = {}
+    prs, bases = {}, set()
     for p in bulk or []:
         prs.setdefault(p.get("headRefName"), p)
+        bases.add(p.get("baseRefName"))
     out = []
     for br, sha in cands:
         pr = prs.get(br)
+        if br in bases:
+            # Other PRs merged into it: a promotion line (dev -> main) that was
+            # also once a PR head. Merged today, in use again tomorrow.
+            if br in merged or pr:
+                out.append((br, "merged, but PRs have been merged into it (a promotion branch?) — left",
+                            None, [], False, ""))
+            continue
         if br in merged:
             flag, how = "-d", "MERGED into %s" % base
         elif pr:
@@ -3216,7 +3244,7 @@ print_peer_entry() {   # print_peer_entry <peer_rows line>
 # What `agentboard-peer export` reads. Only this machine can say which of its
 # sessions are live, so the judgement is made here, with the same helpers the
 # roster uses, and the relay just carries the result.
-#   S pid person name agent state repo branch scope   one per live session
+#   S pid person name agent state repo branch scope beat   one per live session (beat: last heartbeat epoch)
 #   P pid repo path                                   its uncommitted file claims
 #   E env pid holder for since                        a dev env lease held here
 #   V pid holder file since                           the vault lease, if held
@@ -3231,8 +3259,8 @@ cmd__export() {
     pid=$(get_field "$f" pid); repo=$(get_field "$f" repo)
     rb=""; [ -n "$repo" ] && rb=$(basename "$repo")
     st=$(state_of "$f"); sc=$(get_field "$f" scope)
-    printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$(person_of "$f")" "$(name_of "$f")" \
-      "$(get_field "$f" agent)" "$st" "${rb:--}" "$(get_field "$f" branch)" "$sc" | tr -s '\r' ' '
+    printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$(person_of "$f")" "$(name_of "$f")" \
+      "$(get_field "$f" agent)" "$st" "${rb:--}" "$(get_field "$f" branch)" "$sc" "$(get_field "$f" epoch)" | tr -s '\r' ' '
     if [ -n "$repo" ]; then
       live_paths "$pid" "$repo" | while IFS= read -r p; do
         [ -n "$p" ] && printf 'P\t%s\t%s\t%s\n' "$pid" "$rb" "$p"
@@ -3607,7 +3635,11 @@ cmd_tell() {
       *) break ;;
     esac
   done
-  [ -n "$target" ] && [ $# -gt 0 ] || { printf 'usage: agentboard tell <name|pid> [--wait [--timeout <secs>]] "message"\n' >&2; return 1; }
+  [ -n "$target" ] && [ $# -gt 0 ] || {
+    printf 'usage: agentboard tell <name|pid> [--wait [--timeout <secs>]] "message"\n' >&2
+    printf '  --wait  stay until that agent replies (default 540s). Give the call a longer\n' >&2
+    printf '          tool timeout than that: Claude Bash timeout 600000, Codex timeout_ms.\n' >&2
+    return 1; }
   case "$timeout" in ''|*[!0-9]*) printf 'agentboard: --timeout takes a number of seconds\n' >&2; return 1 ;; esac
   local coord=0; is_coordinator "$target" && coord=1
   local to; to=$(resolve_target "$target") || { [ "$coord" = 1 ] && coordinator_warn; return 1; }
@@ -3759,12 +3791,15 @@ cmd_msgs() {
 # it: "shell" and "waiting" are Claude sessions with a live process mid-command.
 #   - it is not on the board: no live session here, and no row for it in a
 #     fresh peer mirror (a mirror that has stopped syncing shows no rows);
-#   - or it is not busy and mail to it has sat unanswered past a limit. A session
-#     out of usage keeps its process and stays "live", but takes no turn, so its
-#     liveness says nothing; the mail it does not answer does. Heartbeat age is
-#     not used: the coordinator sits idle for hours between turns by design, and
-#     the mirrors do not carry it.
-COORD_WAIT="${AGENT_BOARD_COORDINATOR_WAIT:-1800}"   # unanswered mail older than this = down
+#   - or it is not busy, mail to it has sat unanswered past a limit, AND it has
+#     not taken a turn since that mail came (its heartbeat is older). A session
+#     out of usage keeps its process and stays "live", but a poke gives it no
+#     turn, so no Stop or tool hook beats. A healthy one that is poked takes a
+#     turn and beats, whether or not it answers: much of its mail (reports,
+#     "deploy: done") needs no reply. Heartbeat age alone is not used: the
+#     coordinator sits idle for hours between turns by design.
+#   With no heartbeat to read (a peer on an older board), only the first test runs.
+COORD_WAIT="${AGENT_BOARD_COORDINATOR_WAIT:-300}"   # unanswered, and no turn, this long = down
 coordinator() {
   local c=${AGENT_BOARD_COORDINATOR:-}
   [ -n "$c" ] || c=$(ws_list coordinator | head -1)
@@ -3774,23 +3809,28 @@ coordinator_line() {   # coordinator_line <person> [why]
   printf '%s is offline%s: do not wait on the queue, a lease or a row. Ask Morgan in this pane and run your own steps (deploys with the Amafu deploy skill).\n' \
     "$1" "${2:+ ($2)}"
 }
-# coordinator_find <person> -> "local<TAB>pid<TAB>name<TAB>state" or
-# "<label><TAB>-<TAB>name<TAB>state", or nothing when it is not on the board.
+# coordinator_find <person> -> "local<TAB>pid<TAB>name<TAB>state<TAB>beat" or
+# "<label><TAB>pid<TAB>name<TAB>state<TAB>beat", or nothing when it is not on the
+# board. beat is the last heartbeat epoch, "-" when the mirror does not carry it.
 coordinator_find() {
-  local c lc f st pid
+  local c lc f st pid row l beat
   c=$1; lc=$(lc "$c")
   for f in "$SESS"/*.md; do
     [ -e "$f" ] || continue
     [ "$(lc "$(person_of "$f")")" = "$lc" ] || continue
     is_live "$f" || continue
     pid=$(get_field "$f" pid); st=$(state_of "$f")
-    printf 'local\t%s\t%s\t%s\n' "$pid" "$(name_of "$f")" "${st:--}"
+    printf 'local\t%s\t%s\t%s\t%s\n' "$pid" "$(name_of "$f")" "${st:--}" "$(get_field "$f" epoch)"
     return 0
   done
-  peer_rows | awk -F'\t' -v lc="$lc" 'tolower($3)==lc {print $1 "\t-\t" $4 "\t" $6; exit}'
+  row=$(peer_rows | awk -F'\t' -v lc="$lc" 'tolower($3)==lc {print $1 "\t" $2 "\t" $4 "\t" $6; exit}')
+  [ -n "$row" ] || return 0
+  l=${row%%$'\t'*}; pid=$(printf '%s' "$row" | cut -f2)
+  beat=$(awk -F'\t' -v p="$pid" '$1==p {print $2; exit}' "$REMOTED/$l/beats.tsv" 2>/dev/null)
+  printf '%s\t%s\n' "$row" "${beat:--}"
 }
 coordinator_offline() {   # coordinator_offline [person] -> why on stdout; 0 when it is down
-  local c row where pid name st me
+  local c row where pid name st beat me
   c=${1:-$(coordinator)}
   [ -n "$c" ] || return 1
   me=$(find_file 2>/dev/null) && [ "$(lc "$(person_of "$me")")" = "$(lc "$c")" ] && return 1
@@ -3798,14 +3838,15 @@ coordinator_offline() {   # coordinator_offline [person] -> why on stdout; 0 whe
   if [ -z "$row" ]; then
     printf 'not on the board'; return 0
   fi
-  IFS=$'\t' read -r where pid name st <<< "$row"
+  IFS=$'\t' read -r where pid name st beat <<< "$row"
   [ "$st" = busy ] && return 1
-  MSGS="$MSGS" WHERE="$where" PID="$pid" NAME="$name" PERSON="$c" WAIT="$COORD_WAIT" \
+  case "$beat" in ''|*[!0-9]*) return 1 ;; esac   # no heartbeat to read: no verdict
+  MSGS="$MSGS" WHERE="$where" PID="$pid" NAME="$name" PERSON="$c" WAIT="$COORD_WAIT" BEAT="$beat" \
     NOW="$(now_e)" python3 - <<'PY'
 import os, sys, time
 d, where, pid = os.environ["MSGS"], os.environ["WHERE"], os.environ["PID"]
 names = {os.environ["NAME"].lower(), os.environ["PERSON"].lower()} - {"", "-"}
-wait, now = int(os.environ["WAIT"]), int(os.environ["NOW"])
+wait, now, beat = int(os.environ["WAIT"]), int(os.environ["NOW"]), int(os.environ["BEAT"])
 def head(path):
     h = {}
     try:
@@ -3841,8 +3882,8 @@ for n in os.listdir(d) if os.path.isdir(d) else []:
     elif mine:
         to_it.append(ep)
 pending = [e for e in to_it if e > last_from]
-if pending and now - min(pending) > wait:
-    print("%d message(s) to it unanswered since %s" % (
+if pending and now - min(pending) > wait and beat < min(pending):
+    print("%d message(s) to it unanswered since %s, and no turn since" % (
         len(pending), time.strftime("%H:%M", time.localtime(min(pending)))), end="")
     sys.exit(0)
 sys.exit(1)
@@ -3861,7 +3902,7 @@ is_coordinator() {   # is_coordinator <target as typed: person, name, pid, with 
   t=$(lc "${1%@*}")
   [ "$t" = "$(lc "$c")" ] && return 0
   row=$(coordinator_find "$c"); [ -n "$row" ] || return 1
-  IFS=$'\t' read -r _ pid name _ <<< "$row"
+  IFS=$'\t' read -r _ pid name _ _ <<< "$row"
   [ "$t" = "$(lc "$name")" ] || [ "$t" = "$pid" ]
 }
 

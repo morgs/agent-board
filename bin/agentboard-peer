@@ -146,7 +146,7 @@ def cmd_export(_args):
     for f in board_lines():
         kind, rest = f[0], f[1:]
         if kind == "S" and len(rest) >= 8:
-            keys = ("pid", "person", "name", "agent", "state", "repo", "branch", "scope")
+            keys = ("pid", "person", "name", "agent", "state", "repo", "branch", "scope", "beat")
             out["sessions"].append(dict(zip(keys, rest)))
         elif kind == "P" and len(rest) >= 3:
             out["claims"].append(dict(zip(("pid", "repo", "path"), rest)))
@@ -245,6 +245,11 @@ def cmd_import(args):
                               ("pid", "person", "name", "agent", "state", "repo",
                                "branch", "scope")) + "\t%d" % len(claims.get(pid, [])))
     atomic_write(os.path.join(d, "sessions.tsv"), "".join(r + "\n" for r in rows))
+    # The last heartbeat, apart from sessions.tsv: a new column there would land
+    # in the claims count of a board that reads the old layout.
+    atomic_write(os.path.join(d, "beats.tsv"), "".join(
+        "%s\t%s\n" % (clean(s.get("pid")), clean(s.get("beat")))
+        for s in data.get("sessions", []) if s.get("beat")))
     atomic_write(os.path.join(d, "claims.tsv"), "".join(
         "\t".join(clean(cl.get(k)) for k in ("pid", "repo", "path")) + "\n"
         for cl in data.get("claims", [])))

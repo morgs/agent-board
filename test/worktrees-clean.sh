@@ -44,7 +44,7 @@ fake() {   # fake <dir> <scope> -> pid of a live "agent" working in <dir>
   printf '%s' "$p"
 }
 
-# The fake gh: a merged PR is a file $T/gh/merged/<branch, / as %> with "<number> <head oid>"
+# The fake gh: a merged PR is a file $T/gh/merged/<branch, / as %> with "<number> <head oid> [base]"
 # (feat/squashed is #42); open PR #9 is based on feat/stacked. Nothing else has a PR.
 mkdir -p "$T/gh/merged"
 cat > "$T/bin/gh" <<GH
@@ -52,7 +52,7 @@ cat > "$T/bin/gh" <<GH
 D="$T/gh/merged"
 GH
 cat >> "$T/bin/gh" <<'GH'
-pr() { read -r n oid < "$D/${1//\//%}"; printf '{"number":%s,"baseRefName":"main","headRefName":"%s","headRefOid":"%s"}' "$n" "$1" "$oid"; }
+pr() { read -r n oid b < "$D/${1//\//%}"; printf '{"number":%s,"baseRefName":"%s","headRefName":"%s","headRefOid":"%s"}' "$n" "${b:-main}" "$1" "$oid"; }
 case "$*" in
   *"--base feat/stacked"*"--state open"*) echo '[{"number":9}]' ;;
   *"--head "*"--state merged"*)
@@ -124,6 +124,9 @@ git -C "$O" commit -qam 'after the merge'; git -C "$O" checkout -q main
 bo blong merge push        # merged by ancestry, on origin, no PR names it -> left
 bo bopen open              # not merged                    -> not listed
 git -C "$O" branch feat/bfresh main   # no commits of its own yet -> not listed
+bo bpromo merge push       # PR #79 merged it, and PR #80 was merged INTO it -> left
+mpr 79 feat/bpromo
+echo "80 $(git -C "$O" rev-parse feat/bpromo) feat/bpromo" > "$T/gh/merged/feat%bchild"
 mkdir -p "$T/elsewhere"
 git -C "$O" worktree add -q -b feat/other "$T/elsewhere/tree" main 2>/dev/null
 
@@ -155,6 +158,7 @@ want 'branch with no worktree, merged'      "would delete  branch feat/bmerged (
 want 'branch merged by PR: -D and origin'   "would delete  branch feat/bsquash (no worktree)  git -C $O branch -D feat/bsquash && git -C $O push origin --delete feat/bsquash" "$out"
 want 'reused name: left'                    "skipped  branch feat/breused (no worktree)  (MERGED via PR #78 into main BUT it has commits beyond the head of PR #78" "$out"
 want 'long-lived lookalike: left'           "skipped  branch feat/blong (no worktree)  (MERGED into main, but origin/feat/blong is still there and no merged PR names it" "$out"
+want 'a promotion branch: left'             "skipped  branch feat/bpromo (no worktree)  (merged, but PRs have been merged into it (a promotion branch?) — left)" "$out"
 wantnot 'unmerged branch: not listed'       'feat/bopen' "$out"
 wantnot 'fresh branch: not listed'          'feat/bfresh' "$out"
 wantnot 'checked-out base: not listed'      'branch main' "$out"
@@ -186,6 +190,7 @@ want 'branch-only by PR: local and origin'  "removed  branch feat/bsquash (no wo
 yes_ 'origin/feat/bsquash is gone'          '! git -C "$O" ls-remote --exit-code --heads origin feat/bsquash >/dev/null'
 yes_ 'the reused branch stays'              'git -C "$O" rev-parse -q --verify feat/breused >/dev/null'
 yes_ 'the long-lived lookalike stays, both sides' 'git -C "$O" rev-parse -q --verify feat/blong >/dev/null && git -C "$O" ls-remote --exit-code --heads origin feat/blong >/dev/null'
+yes_ 'the promotion branch stays, both sides' 'git -C "$O" rev-parse -q --verify feat/bpromo >/dev/null && git -C "$O" ls-remote --exit-code --heads origin feat/bpromo >/dev/null'
 yes_ 'the unmerged and fresh branches stay' 'git -C "$O" rev-parse -q --verify feat/bopen >/dev/null && git -C "$O" rev-parse -q --verify feat/bfresh >/dev/null'
 yes_ 'dirty work is untouched'            'grep -q more "$T/app-dirty/dirty.txt"'
 yes_ 'untracked work is untouched'        '[ -f "$T/app-untracked/notes.txt" ]'

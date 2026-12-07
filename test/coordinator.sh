@@ -62,7 +62,11 @@ echo
 echo 'mail unanswered past the limit'
 msg old $(( $(now) - 4000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
 out=$(cd /tmp && "$AB" check)
-has 'check says down, and why' "$out" 'FRIDAY is offline (2 message(s) to it unanswered since'
+hasnt 'but it took a turn since (a report needs no reply): up' "$out" "$LINE"
+FF="$AGENT_BOARD_DIR/sessions/$F.md"
+sed -i.bak "s/^epoch: .*/epoch: $(( $(now) - 5000 ))/" "$FF"; rm -f "$FF.bak"
+out=$(cd /tmp && "$AB" check)
+has 'no turn since that mail: down, and why' "$out" 'FRIDAY is offline (2 message(s) to it unanswered since'
 printf '{"name":"cos","status":"busy"}\n' > "$AGENT_BOARD_CC_SESSIONS/$F.json"
 out=$(cd /tmp && "$AB" check)
 hasnt 'not while it is busy' "$out" "$LINE"
@@ -100,7 +104,10 @@ out=$(cd /tmp && "$AB" check)
 hasnt 'live in a fresh mirror: no line' "$out" "$LINE"
 msg out1 $(( $(now) - 4000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' 'to: FRIDAY@mydev'
 out=$(cd /tmp && "$AB" check)
-has 'unanswered across machines: down' "$out" 'FRIDAY is offline (1 message(s) to it unanswered'
+hasnt 'a peer on an older board (no beats.tsv): no verdict' "$out" "$LINE"
+printf '2179\t%s\n' "$(( $(now) - 5000 ))" > "$R/beats.tsv"
+out=$(cd /tmp && "$AB" check)
+has 'unanswered across machines, no turn since: down' "$out" 'FRIDAY is offline (1 message(s) to it unanswered'
 ( sleep 2; msg reply2 "$(now)" 'from_pid: 2179' 'from_name: chief-of-staff' 'from_agent: claude' "to: $ME" 'origin: mydev' ) &
 out=$("$AB" tell FRIDAY@mydev --wait --timeout 20 'go ansible?' 2>&1); rc=$?
 has 'tell --wait across the relay' "$out" 'reply text reply2'
@@ -110,6 +117,16 @@ hasnt 'the reply clears it' "$out" "$LINE"
 echo $(( $(now) - 4000 )) > "$R/synced"
 out=$(cd /tmp && "$AB" check)
 has 'a mirror that stopped syncing: down' "$out" 'FRIDAY is offline (not on the board)'
+
+echo
+echo 'named in the workspace profile'
+unset AGENT_BOARD_COORDINATOR
+printf '[shared-main]\nboard\n\n[coordinator]\nFRIDAY\n' > "$AGENT_BOARD_DIR/workspace.local"
+out=$(cd /tmp && "$AB" check)
+has 'the [coordinator] section is read' "$out" 'FRIDAY is offline (not on the board)'
+out=$("$AB" workspace 2>&1); rc=$?
+is  'workspace still renders' "$rc" 0
+has 'with its policies' "$out" 'board'
 
 echo
 printf 'passed %s, failed %s\n' "$pass" "$fail"

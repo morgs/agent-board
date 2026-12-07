@@ -168,6 +168,12 @@ out=$(cd "$T" && ab "$A" tell twin@beta 'this one' 2>&1)
 has   'qualified, it goes'                     "$out" 'twin@beta'
 
 echo
+echo 'the heartbeat crosses in its own file'
+check 'sessions.tsv keeps its layout (claims last)' "$(awk -F'\t' '{print NF}' "$A/remote/beta/sessions.tsv" | sort -u)" 9
+beat=$(awk -F'\t' -v p="$PB2" '$1==p {print $2}' "$A/remote/beta/beats.tsv" 2>/dev/null)
+check 'beats.tsv carries the session file epoch' "$beat" "$(sed -n 's/^epoch: //p' "$B/sessions/$PB2.md")"
+
+echo
 echo 'names are issued unique across machines'
 # Groot is live on beta; a new alpha session must not be handed the same person.
 taken=$(cut -f2 "$A/remote/beta/sessions.tsv" | sort -u | tr '\n' ' ')

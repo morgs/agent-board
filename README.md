@@ -127,12 +127,15 @@ with one line, and `tell` to it repeats the line after sending:
     FRIDAY is offline (not on the board): do not wait on the queue, a lease or a row. Ask Morgan in this pane and run your own steps (deploys with the Amafu deploy skill).
 
 Offline means: no live session holds that person here or in a fresh peer mirror
-(a mirror that stopped syncing counts as gone), **or** it is not busy and mail to it
-has sat unanswered for `AGENT_BOARD_COORDINATOR_WAIT` seconds (default 1800). The
-second test is the one that catches a session out of usage: its process stays up, so
-it still looks live. The state word is not used: `shell` and `waiting` are live
-Claude sessions mid-command. Heartbeat age is not used either: the coordinator idles
-for hours between turns, and the mirrors do not carry it.
+(a mirror that stopped syncing counts as gone), **or** it is not busy, mail to it has
+sat unanswered for `AGENT_BOARD_COORDINATOR_WAIT` seconds (default 300), and it has
+taken no turn since that mail (its heartbeat is older). The second test catches a
+session out of usage: its process stays up, so it still looks live, but a poke gives
+it no turn. A healthy one that is poked takes a turn, whether or not it replies. The
+state word is not used: `shell` and `waiting` are live Claude sessions mid-command.
+Heartbeat age alone is not used: the coordinator idles for hours between turns. The
+heartbeat crosses machines in the mirror's `beats.tsv`; a peer on an older board has
+none, and then only the first test runs.
 
 **The profile is gitignored here, but it is meant to be shared.** It describes a
 workspace, not this tool, and a team works in the same repos — so one file describes
@@ -425,7 +428,8 @@ worktree was removed by hand, or made in the main checkout, is listed when it is
 the default branch, not checked out anywhere, and merged: by ancestry (`-d`), or by a
 merged PR whose head the branch has not moved past (`-D`; a branch rebased after the
 merge passes when `git cherry` finds every commit upstream). An unmerged branch is
-not listed. origin's copy goes only when a merged PR names it, origin still points at
+not listed, and neither is one made from the base and never committed to. A branch
+that PRs have been merged into (`dev` in a `dev -> main` flow) is left on both sides. origin's copy goes only when a merged PR names it, origin still points at
 that PR's head (or at a commit on the base), and no open PR is based on it. A merged
 branch that is still on origin with no PR behind it looks like a long-lived line
 (`19.0-dev`, a dev box branch), so both copies stay and the line says so.
@@ -1520,7 +1524,7 @@ exactly the failure this board exists to prevent.
 | `AGENT_BOARD_ANON_RETRY_SECS` | `60` | how often a session that drew `Anon` from a full pool looks for a free name |
 | `AGENT_BOARD_DELIVER_ON_STOP` | `1` | `0` stops messages being pushed at end of turn |
 | `AGENT_BOARD_COORDINATOR` | `[coordinator]` in the profile | the person whose absence `check` and `tell` report |
-| `AGENT_BOARD_COORDINATOR_WAIT` | `1800` | seconds mail to a coordinator that is not busy may sit unanswered before it counts as offline |
+| `AGENT_BOARD_COORDINATOR_WAIT` | `300` | seconds mail to a coordinator that is not busy may sit unanswered, with no turn since, before it counts as offline |
 | `AGENT_BOARD_WAIT_POLL` | `3` | how often `tell --wait` looks for the reply |
 | `AGENT_BOARD_POKE_CMD` | unset | run as `<cmd> <pid> <name> <socket>` to wake an idle target |
 | `AGENT_BOARD_POKE_TTL` | `14400` | how long a poke that could not land is tried again |
