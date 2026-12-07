@@ -423,7 +423,7 @@ working in its tree, so run it from the main checkout:
 `--dry-run` prints the same lines as `would remove ...` with the commands, and does
 nothing. The exit status is 1 if a step failed.
 
-**Merged branches with no worktree are cleaned too.** A branch left after its
+**Merged branches with no worktree are cleaned too, when they are yours.** A branch whose merged PR another GitHub user opened is never touched, here or on origin (`merged via PR #N by <login>, not yours: left for the owner`); yours means the PR author is the user `gh` is signed in as. A branch left after its
 worktree was removed by hand, or made in the main checkout, is listed when it is not
 the default branch, not checked out anywhere, and merged: by ancestry (`-d`), or by a
 merged PR whose head the branch has not moved past (`-D`; a branch rebased after the

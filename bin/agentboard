@@ -2886,8 +2886,19 @@ def branch_rows():
     # One call for the repo, not one per branch: a checkout can hold 200 branches.
     # Newest first, so the first PR seen for a head name is its latest.
     bulk = gh(main, "pr", "list", "--state", "merged", "--limit", "1000",
-              "--json", "number,baseRefName,headRefName,headRefOid")
+              "--json", "number,baseRefName,headRefName,headRefOid,author")
     open_bases, gh_open_ok = None, False
+    # An agent cleans up its own merged work, nobody else's: a PR branch goes only
+    # when the PR's author is the GitHub user this machine is signed in as.
+    me = ""
+    if shutil.which("gh"):
+        try:
+            r = subprocess.run(["gh", "api", "user", "--jq", ".login"], cwd=main,
+                               capture_output=True, text=True, timeout=20,
+                               env=dict(os.environ, GH_PROMPT_DISABLED="1"))
+            me = r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            me = ""
     prs, bases = {}, set()
     for p in bulk or []:
         prs.setdefault(p.get("headRefName"), p)
@@ -2901,6 +2912,11 @@ def branch_rows():
             if br in merged or pr:
                 out.append((br, "merged, but PRs have been merged into it (a promotion branch?) — left",
                             None, [], False, ""))
+            continue
+        if pr and (not me or ((pr.get("author") or {}).get("login") or "") != me):
+            out.append((br, "merged via PR #%s by %s, not yours: left for the owner"
+                        % (pr["number"], (pr.get("author") or {}).get("login") or "?"),
+                        None, [], False, ""))
             continue
         if br in merged:
             flag, how = "-d", "MERGED into %s" % base
