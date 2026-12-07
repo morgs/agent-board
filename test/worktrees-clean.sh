@@ -44,13 +44,26 @@ fake() {   # fake <dir> <scope> -> pid of a live "agent" working in <dir>
   printf '%s' "$p"
 }
 
-# The fake gh: feat/squashed was merged by PR #42; open PR #9 is based on
-# feat/stacked. Everything else: no PRs.
-cat > "$T/bin/gh" <<'GH'
-#!/bin/sh
+# The fake gh: a merged PR is a file $T/gh/merged/<branch, / as %> with
+# "<number> <head oid> [base [author]]"; the signed-in user is "me".
+# (feat/squashed is #42); open PR #9 is based on feat/stacked. Nothing else has a PR.
+mkdir -p "$T/gh/merged"
+cat > "$T/bin/gh" <<GH
+#!/bin/bash
+D="$T/gh/merged"
+GH
+cat >> "$T/bin/gh" <<'GH'
+pr() { read -r n oid b a < "$D/${1//\//%}"; printf '{"number":%s,"baseRefName":"%s","headRefName":"%s","headRefOid":"%s","author":{"login":"%s"}}' "$n" "${b:-main}" "$1" "$oid" "${a:-me}"; }
 case "$*" in
-  *"--head feat/squashed"*"--state merged"*) echo '[{"number":42,"baseRefName":"main"}]' ;;
-  *"--base feat/stacked"*"--state open"*)    echo '[{"number":9}]' ;;
+  "api user"*) echo me ;;
+  *"--base feat/stacked"*"--state open"*) echo '[{"number":9}]' ;;
+  *"--head "*"--state merged"*)
+    b=$(printf '%s\n' "$@" | awk 'p {print; exit} $0=="--head" {p=1}')
+    if [ -f "$D/${b//\//%}" ]; then printf '['; pr "$b"; printf ']\n'; else echo '[]'; fi ;;
+  *"--state merged"*)
+    printf '['; sep=""
+    for f in "$D"/*; do [ -e "$f" ] || continue; printf '%s' "$sep"; n=$(basename "$f"); pr "${n//%//}"; sep=","; done
+    printf ']\n' ;;
   *) echo '[]' ;;
 esac
 GH
@@ -61,7 +74,7 @@ O="$T/app"
 git init -q --bare -b main "$T/origin.git"
 mkdir -p "$O"; git -C "$O" init -q -b main
 git -C "$O" config user.email t@t; git -C "$O" config user.name t
-printf 'x\n' > "$O/README.md"; printf '*.db\n__pycache__/\n' > "$O/.gitignore"
+printf 'x\n' > "$O/README.md"; printf '*.db\n__pycache__/\n.terraform/\n' > "$O/.gitignore"
 git -C "$O" add README.md .gitignore; git -C "$O" commit -qm init
 git -C "$O" remote add origin "$T/origin.git"; git -C "$O" push -q origin main
 
@@ -80,6 +93,10 @@ wt plain   merge push    # merged, on origin           -> all three go
 wt stacked merge push    # merged, an open PR on it    -> origin/feat/stacked stays
 wt local                 # merged, never pushed        -> no remote step
 wt squashed squash       # merged by PR #42            -> branch -D
+mpr() { echo "$1 $(git -C "$O" rev-parse "$2")" > "$T/gh/merged/${2//\//%}"; }   # mpr <number> <branch>
+mpr 42 feat/squashed
+wt httpc;    mkdir -p "$T/app-httpc/.http_cache"; printf 'x' > "$T/app-httpc/.http_cache/c.sqlite"
+wt tf;       mkdir -p "$T/app-tf/env/.terraform/providers"; printf 'x' > "$T/app-tf/env/.terraform/providers/p"
 wt dirty;    printf 'more\n' >> "$T/app-dirty/dirty.txt"
 wt untracked; printf 'new\n' > "$T/app-untracked/notes.txt"
 wt data;     printf 'rows\n' > "$T/app-data/local.db"
@@ -88,6 +105,32 @@ wt open open             # not merged
 wt busy;     fake "$T/app-busy" 'busy in its own tree' >/dev/null
 wt self                  # this test is the agent that made it
 "$AB" claim --pid "$$" --agent claude --cwd "$T/app-self" --scope 'mine' >/dev/null
+# Branches with no worktree, made in the main checkout.
+bo() {   # bo <name> [merge|squash|open] [push]: feat/<name> with one commit, main checked out again
+  git -C "$O" checkout -q -b "feat/$1" main
+  printf '%s\n' "$1" > "$O/$1.txt"; git -C "$O" add "$1.txt"; git -C "$O" commit -qm "$1"
+  [ "${3:-}" = push ] && git -C "$O" push -q origin "feat/$1" 2>/dev/null
+  git -C "$O" checkout -q main
+  case "${2:-merge}" in
+    merge)  git -C "$O" merge -q --no-ff -m "merge $1" "feat/$1" ;;
+    squash) git -C "$O" merge -q --squash "feat/$1" >/dev/null && git -C "$O" commit -qm "squash $1" ;;
+  esac
+}
+bo bmerged                 # merged, never pushed         -> branch -d
+bo bsquash squash push     # merged by PR #77, on origin  -> branch -D, origin goes
+mpr 77 feat/bsquash
+bo breused squash push     # PR #78 merged, then a new commit on the same name -> left
+mpr 78 feat/breused
+git -C "$O" checkout -q feat/breused; printf 'more\n' >> "$O/breused.txt"
+git -C "$O" commit -qam 'after the merge'; git -C "$O" checkout -q main
+bo blong merge push        # merged by ancestry, on origin, no PR names it -> left
+bo bopen open              # not merged                    -> not listed
+git -C "$O" branch feat/bfresh main   # no commits of its own yet -> not listed
+bo bpat squash push        # PR #81 by a colleague         -> left, both sides
+echo "81 $(git -C "$O" rev-parse feat/bpat) main pat" > "$T/gh/merged/feat%bpat"
+bo bpromo merge push       # PR #79 merged it, and PR #80 was merged INTO it -> left
+mpr 79 feat/bpromo
+echo "80 $(git -C "$O" rev-parse feat/bpromo) feat/bpromo" > "$T/gh/merged/feat%bchild"
 mkdir -p "$T/elsewhere"
 git -C "$O" worktree add -q -b feat/other "$T/elsewhere/tree" main 2>/dev/null
 
@@ -95,6 +138,7 @@ echo 'the report alone removes nothing'
 out=$(cd "$O" && "$AB" worktrees)
 want 'it still prints the verdicts'   'MERGED and clean -> git worktree remove' "$out"
 want 'the branch commands name the main checkout' "git -C $O branch -d feat/plain" "$out"
+want 'and the merged branches with no worktree' "branch feat/bmerged (no worktree)  MERGED into main -> git -C $O branch -d feat/bmerged" "$out"
 yes_ 'and every tree is still there'  '[ -d "$T/app-plain" ]'
 
 echo
@@ -112,13 +156,24 @@ want 'unmerged: skipped'                     "skipped  $T/app-open [feat/open]  
 want 'another agent in it: skipped'          "skipped  $T/app-busy [feat/busy]  (an agent is working here)" "$out"
 want 'my own tree is not "an agent"'          "would remove  $T/app-self" "$out"
 want 'another tool'"'"'s tree: skipped'          "skipped  $T/elsewhere/tree [feat/other]  (another tool manages this one" "$out"
+want 'untracked .http_cache: not dirty'    "would remove  $T/app-httpc [feat/httpc]  rm -r $T/app-httpc/.http_cache && git worktree remove" "$out"
+want 'ignored .terraform: a cache'          "would remove  $T/app-tf [feat/tf]" "$out"
+want 'branch with no worktree, merged'      "would delete  branch feat/bmerged (no worktree)  git -C $O branch -d feat/bmerged  (not on origin)" "$out"
+want 'branch merged by PR: -D and origin'   "would delete  branch feat/bsquash (no worktree)  git -C $O branch -D feat/bsquash && git -C $O push origin --delete feat/bsquash" "$out"
+want 'reused name: left'                    "skipped  branch feat/breused (no worktree)  (MERGED via PR #78 into main BUT it has commits beyond the head of PR #78" "$out"
+want 'long-lived lookalike: left'           "skipped  branch feat/blong (no worktree)  (MERGED into main, but origin/feat/blong is still there and no merged PR names it" "$out"
+want "a colleague's PR branch: left"        "skipped  branch feat/bpat (no worktree)  (merged via PR #81 by pat, not yours: left for the owner)" "$out"
+want 'a promotion branch: left'             "skipped  branch feat/bpromo (no worktree)  (merged, but PRs have been merged into it (a promotion branch?) — left)" "$out"
+wantnot 'unmerged branch: not listed'       'feat/bopen' "$out"
+wantnot 'fresh branch: not listed'          'feat/bfresh' "$out"
+wantnot 'checked-out base: not listed'      'branch main' "$out"
 yes_ 'nothing was removed'                   '[ -d "$T/app-plain" ] && git -C "$O" rev-parse -q --verify feat/plain >/dev/null'
 yes_ '--clean --dry-run is a dry run too'    '(cd "$O" && "$AB" worktrees --clean --dry-run) | grep -q "would remove" && [ -d "$T/app-plain" ]'
 
 echo
 echo 'standing in a tree: not that one'
 out=$(cd "$T/app-self" && "$AB" worktrees --dry-run)
-want 'refuses the tree under the cursor' "skipped  $T/app-self [feat/self]  (you are standing in it — cd $O and run it again)" "$out"
+want 'refuses the tree under the cursor' "skipped  $T/app-self [feat/self]  (you are standing in it: cd out of $T/app-self first (cd $O), then run it again)" "$out"
 
 echo
 echo '--clean'
@@ -132,6 +187,17 @@ yes_ 'and it really is still on origin'   'git -C "$O" ls-remote --exit-code --h
 want 'squash-merged goes with -D'         "removed  $T/app-squashed [feat/squashed]" "$out"
 want 'a cache does not hold a tree back'  "removed  $T/app-cache [feat/cache]" "$out"
 want 'my own tree goes'                   "removed  $T/app-self [feat/self]" "$out"
+want 'the http cache does not hold it back' "removed  $T/app-httpc [feat/httpc]" "$out"
+yes_ 'and that tree is gone'                '[ ! -d "$T/app-httpc" ]'
+want 'the terraform cache neither'          "removed  $T/app-tf [feat/tf]" "$out"
+want 'branch-only: deleted'                 "removed  branch feat/bmerged (no worktree)  (branch feat/bmerged; not on origin)" "$out"
+want 'branch-only by PR: local and origin'  "removed  branch feat/bsquash (no worktree)  (branch feat/bsquash, origin/feat/bsquash)" "$out"
+yes_ 'origin/feat/bsquash is gone'          '! git -C "$O" ls-remote --exit-code --heads origin feat/bsquash >/dev/null'
+yes_ 'the reused branch stays'              'git -C "$O" rev-parse -q --verify feat/breused >/dev/null'
+yes_ 'the long-lived lookalike stays, both sides' 'git -C "$O" rev-parse -q --verify feat/blong >/dev/null && git -C "$O" ls-remote --exit-code --heads origin feat/blong >/dev/null'
+yes_ "the colleague's branch stays, both sides" 'git -C "$O" rev-parse -q --verify feat/bpat >/dev/null && git -C "$O" ls-remote --exit-code --heads origin feat/bpat >/dev/null'
+yes_ 'the promotion branch stays, both sides' 'git -C "$O" rev-parse -q --verify feat/bpromo >/dev/null && git -C "$O" ls-remote --exit-code --heads origin feat/bpromo >/dev/null'
+yes_ 'the unmerged and fresh branches stay' 'git -C "$O" rev-parse -q --verify feat/bopen >/dev/null && git -C "$O" rev-parse -q --verify feat/bfresh >/dev/null'
 yes_ 'dirty work is untouched'            'grep -q more "$T/app-dirty/dirty.txt"'
 yes_ 'untracked work is untouched'        '[ -f "$T/app-untracked/notes.txt" ]'
 yes_ 'ignored data is untouched'          '[ -f "$T/app-data/local.db" ]'

@@ -1,0 +1,133 @@
+#!/bin/bash
+# Verifies the coordinator-offline line (`check`, `tell`) and `tell --wait`.
+# Runs against a throwaway AGENT_BOARD_DIR, with a fake coordinator session here
+# and a fake peer mirror for the cross-machine case.
+#
+#   ~/agent-board/test/coordinator.sh
+set -uo pipefail
+AB=${AB:-$HOME/agent-board/bin/agentboard}
+export AGENT_BOARD_DIR AGENT_BOARD_CC_SESSIONS AGENT_BOARD_WAIT_POLL=1
+AGENT_BOARD_DIR=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/agentboard-coord.XXXXXX")" && pwd -P)
+AGENT_BOARD_CC_SESSIONS="$AGENT_BOARD_DIR/cc"
+mkdir -p "$AGENT_BOARD_CC_SESSIONS"
+FAKES=()
+cleanup() { for p in ${FAKES+"${FAKES[@]}"}; do kill "$p" 2>/dev/null; done; rm -rf "$AGENT_BOARD_DIR"; }
+trap cleanup EXIT
+
+pass=0; fail=0
+has()  { case "$2" in *"$3"*) pass=$((pass+1)); printf '  ok    %s\n' "$1" ;;
+         *) fail=$((fail+1)); printf '  FAIL  %s\n          wanted: %s\n          got:    %s\n' "$1" "$3" "$(printf '%s' "$2" | tr '\n' '|')" ;; esac; }
+hasnt(){ case "$2" in *"$3"*) fail=$((fail+1)); printf '  FAIL  %s\n          must not contain: %s\n          got: %s\n' "$1" "$3" "$(printf '%s' "$2" | tr '\n' '|')" ;;
+         *) pass=$((pass+1)); printf '  ok    %s\n' "$1" ;; esac; }
+is()   { if [ "$2" = "$3" ]; then pass=$((pass+1)); printf '  ok    %s\n' "$1"; else fail=$((fail+1)); printf '  FAIL  %s (want %s, got %s)\n' "$1" "$3" "$2"; fi; }
+
+M="$AGENT_BOARD_DIR/messages"
+msg() {   # msg <file-tag> <epoch> <header lines...>: a message file as the board writes it
+  local tag=$1 ep=$2; shift 2
+  mkdir -p "$M"
+  { printf '%s\n' "$@"; printf 'epoch: %s\ntime: -\n\nreply text %s\n' "$ep" "$tag"; } > "$M/$ep.0.$tag.md"
+}
+now() { date +%s; }
+
+"$AB" claim >/dev/null              # this test is an agent on the board
+ME=$(sed -n 's/^pid: //p' "$("$AB" mine)")
+LINE='is offline'
+
+echo 'no coordinator named: nothing'
+out=$(cd /tmp && "$AB" check)
+hasnt 'check has no line' "$out" "$LINE"
+
+export AGENT_BOARD_COORDINATOR=FRIDAY
+echo
+echo 'named, not on the board'
+out=$(cd /tmp && "$AB" check)
+has 'check says so, first' "$(printf '%s' "$out" | head -1)" 'FRIDAY is offline (not on the board): do not wait on the queue, a lease or a row. Ask Morgan in this pane and run your own steps (deploys with the Amafu deploy skill).'
+out=$("$AB" tell FRIDAY 'go?' 2>&1); rc=$?
+has 'tell fails, and says why' "$out" 'FRIDAY is offline (not on the board)'
+is 'tell exits 1' "$rc" 1
+
+echo
+echo 'on the board here, idle, no mail waiting'
+printf 'cos = FRIDAY\n' > "$AGENT_BOARD_DIR/persons.local"
+sleep 3000 & F=$!; disown "$F" 2>/dev/null; FAKES+=("$F")
+"$AB" claim --pid "$F" --agent claude --cwd /tmp --name cos >/dev/null
+printf '{"name":"cos","status":"idle"}\n' > "$AGENT_BOARD_CC_SESSIONS/$F.json"
+out=$(cd /tmp && "$AB" check)
+hasnt 'no line' "$out" "$LINE"
+out=$("$AB" tell FRIDAY 'deploy: done' 2>&1)
+has 'tell sends' "$out" 'sent to FRIDAY · cos'
+hasnt 'and no line: the mail is new' "$out" "$LINE"
+
+echo
+echo 'mail unanswered past the limit'
+msg old $(( $(now) - 4000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
+out=$(cd /tmp && "$AB" check)
+hasnt 'but it took a turn since (a report needs no reply): up' "$out" "$LINE"
+FF="$AGENT_BOARD_DIR/sessions/$F.md"
+sed -i.bak "s/^epoch: .*/epoch: $(( $(now) - 5000 ))/" "$FF"; rm -f "$FF.bak"
+out=$(cd /tmp && "$AB" check)
+has 'no turn since that mail: down, and why' "$out" 'FRIDAY is offline (2 message(s) to it unanswered since'
+printf '{"name":"cos","status":"busy"}\n' > "$AGENT_BOARD_CC_SESSIONS/$F.json"
+out=$(cd /tmp && "$AB" check)
+hasnt 'not while it is busy' "$out" "$LINE"
+printf '{"name":"cos","status":"shell"}\n' > "$AGENT_BOARD_CC_SESSIONS/$F.json"
+msg ans $(( $(now) - 10 )) "from_pid: $F" 'from_name: cos' 'from_agent: claude' "to: $ME"
+out=$(cd /tmp && "$AB" check)
+hasnt 'an answer clears it ("shell" is not down)' "$out" "$LINE"
+
+echo
+echo 'tell --wait'
+( sleep 2; msg reply1 "$(now)" "from_pid: $F" 'from_name: cos' 'from_agent: claude' "to: $ME" ) &
+out=$("$AB" tell FRIDAY --wait --timeout 20 'queue turn?' 2>&1); rc=$?
+has 'prints the reply'  "$out" 'reply text reply1'
+is  'exits 0'           "$rc" 0
+has 'and marks it read' "$(cat "$AGENT_BOARD_DIR/read/$ME" 2>/dev/null)" 'reply1'
+msg other "$(now)" "from_pid: 999999" 'from_name: someone' 'from_agent: claude' "to: $ME"
+out=$("$AB" tell FRIDAY --timeout 2 'anyone?' 2>&1); rc=$?
+has 'a timeout says so' "$out" 'no reply from FRIDAY in 2s'
+hasnt 'mail from another agent is not the reply' "$out" 'reply text other'
+is  'and exits 124'     "$rc" 124
+out=$("$AB" tell FRIDAY 'about --wait flags' 2>&1)
+has 'flags only before the text' "$(cat "$M"/*.md)" 'about --wait flags'
+out=$("$AB" tell FRIDAY --timeout soon 'x' 2>&1); rc=$?
+is  'a bad timeout is refused' "$rc" 1
+
+echo
+echo 'on a peer'
+kill "$F" 2>/dev/null; sleep 0.2
+rm -f "$M"/*.md
+printf '[local]\nlabel = mac\n[peer]\nlabel = mydev\nssh = mydev\n' > "$AGENT_BOARD_DIR/machines.local"
+R="$AGENT_BOARD_DIR/remote/mydev"; mkdir -p "$R"
+printf '2179\tFRIDAY\tchief-of-staff\tclaude\tidle\tchief-of-staff\tmain\t-\t0\n' > "$R/sessions.tsv"
+now > "$R/synced"
+out=$(cd /tmp && "$AB" check)
+hasnt 'live in a fresh mirror: no line' "$out" "$LINE"
+msg out1 $(( $(now) - 4000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' 'to: FRIDAY@mydev'
+out=$(cd /tmp && "$AB" check)
+hasnt 'a peer on an older board (no beats.tsv): no verdict' "$out" "$LINE"
+printf '2179\t%s\n' "$(( $(now) - 5000 ))" > "$R/beats.tsv"
+out=$(cd /tmp && "$AB" check)
+has 'unanswered across machines, no turn since: down' "$out" 'FRIDAY is offline (1 message(s) to it unanswered'
+( sleep 2; msg reply2 "$(now)" 'from_pid: 2179' 'from_name: chief-of-staff' 'from_agent: claude' "to: $ME" 'origin: mydev' ) &
+out=$("$AB" tell FRIDAY@mydev --wait --timeout 20 'go ansible?' 2>&1); rc=$?
+has 'tell --wait across the relay' "$out" 'reply text reply2'
+is  'exits 0' "$rc" 0
+out=$(cd /tmp && "$AB" check)
+hasnt 'the reply clears it' "$out" "$LINE"
+echo $(( $(now) - 4000 )) > "$R/synced"
+out=$(cd /tmp && "$AB" check)
+has 'a mirror that stopped syncing: down' "$out" 'FRIDAY is offline (not on the board)'
+
+echo
+echo 'named in the workspace profile'
+unset AGENT_BOARD_COORDINATOR
+printf '[shared-main]\nboard\n\n[coordinator]\nFRIDAY\n' > "$AGENT_BOARD_DIR/workspace.local"
+out=$(cd /tmp && "$AB" check)
+has 'the [coordinator] section is read' "$out" 'FRIDAY is offline (not on the board)'
+out=$("$AB" workspace 2>&1); rc=$?
+is  'workspace still renders' "$rc" 0
+has 'with its policies' "$out" 'board'
+
+echo
+printf 'passed %s, failed %s\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]

@@ -240,9 +240,10 @@ git -C "$O" worktree add -q -b feat/squashed "$T/app-squashed" main 2>/dev/null
 printf 's\n' > "$T/app-squashed/s.txt"
 git -C "$T/app-squashed" add s.txt; git -C "$T/app-squashed" commit -qm s
 mkdir -p "$T/fakebin"
-cat > "$T/fakebin/gh" <<'GH'
+# The PR's head commit is the branch tip: -D is safe only up to what the PR merged.
+cat > "$T/fakebin/gh" <<GH
 #!/bin/sh
-case "$*" in *"--head feat/squashed"*) echo '[{"number":42,"baseRefName":"19.0-dev"}]';; *) echo '[]';; esac
+case "\$*" in *"--head feat/squashed"*) echo '[{"number":42,"baseRefName":"19.0-dev","headRefOid":"$(git -C "$O" rev-parse feat/squashed)"}]';; *) echo '[]';; esac
 GH
 chmod +x "$T/fakebin/gh"
 out=$(cd "$O" && PATH="$T/fakebin:$PATH" "$AB" worktrees)

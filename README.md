@@ -120,6 +120,23 @@ parked in it ships on the next run — including a run started by someone else f
 unrelated reason. Sharing a `main` and deploying from the tree are different
 properties and a repo can have either alone, so they are separate lists.
 
+**`[coordinator]` names the session that runs the queue** (one person, e.g.
+`FRIDAY`; `AGENT_BOARD_COORDINATOR` overrides). When it is offline, `check` opens
+with one line, and `tell` to it repeats the line after sending:
+
+    FRIDAY is offline (not on the board): do not wait on the queue, a lease or a row. Ask Morgan in this pane and run your own steps (deploys with the Amafu deploy skill).
+
+Offline means: no live session holds that person here or in a fresh peer mirror
+(a mirror that stopped syncing counts as gone), **or** it is not busy, mail to it has
+sat unanswered for `AGENT_BOARD_COORDINATOR_WAIT` seconds (default 300), and it has
+taken no turn since that mail (its heartbeat is older). The second test catches a
+session out of usage: its process stays up, so it still looks live, but a poke gives
+it no turn. A healthy one that is poked takes a turn, whether or not it replies. The
+state word is not used: `shell` and `waiting` are live Claude sessions mid-command.
+Heartbeat age alone is not used: the coordinator idles for hours between turns. The
+heartbeat crosses machines in the mirror's `beats.tsv`; a peer on an older board has
+none, and then only the first test runs.
+
 **The profile is gitignored here, but it is meant to be shared.** It describes a
 workspace, not this tool, and a team works in the same repos — so one file describes
 everybody's machine. Keep it in a repo the team already pulls and point
@@ -170,6 +187,7 @@ classification cannot save you there.
 
     agentboard say  "..."              # broadcast to every live agent
     agentboard tell <name|pid> "..."   # message one agent
+    agentboard tell <name> --wait [--timeout 540] "..."   # and stay until it replies
     agentboard inbox [--peek]          # messages for me; marks them read
     agentboard msgs  [seconds]         # recent traffic, everyone's
 
@@ -404,6 +422,26 @@ working in its tree, so run it from the main checkout:
 
 `--dry-run` prints the same lines as `would remove ...` with the commands, and does
 nothing. The exit status is 1 if a step failed.
+
+**Merged branches with no worktree are cleaned too, when they are yours.** A branch whose merged PR another GitHub user opened is never touched, here or on origin (`merged via PR #N by <login>, not yours: left for the owner`); yours means the PR author is the user `gh` is signed in as. A branch left after its
+worktree was removed by hand, or made in the main checkout, is listed when it is not
+the default branch, not checked out anywhere, and merged: by ancestry (`-d`), or by a
+merged PR whose head the branch has not moved past (`-D`; a branch rebased after the
+merge passes when `git cherry` finds every commit upstream). An unmerged branch is
+not listed, and neither is one made from the base and never committed to. A branch
+that PRs have been merged into (`dev` in a `dev -> main` flow) is left on both sides. origin's copy goes only when a merged PR names it, origin still points at
+that PR's head (or at a commit on the base), and no open PR is based on it. A merged
+branch that is still on origin with no PR behind it looks like a long-lived line
+(`19.0-dev`, a dev box branch), so both copies stay and the line says so.
+
+    removed  branch feat/old-export (no worktree)  (branch feat/old-export, origin/feat/old-export)
+    skipped  branch dev-acorn (no worktree)  (MERGED by cherry-pick ..., but origin/dev-acorn is still there and no merged PR names it (a long-lived branch?) — left)
+
+`.http_cache` and `.terraform` count as caches as well. When one is untracked rather
+than ignored (a branch from before its `.gitignore` line), `--clean` removes exactly
+that directory first, and prints it, because `git worktree remove` refuses untracked
+files without `--force`. If you run `--clean` from inside a worktree it would remove,
+that one is skipped with `cd out of <path> first (cd <main checkout>), then run it again`.
 
 ## Liveness
 
@@ -867,6 +905,16 @@ Consequences worth knowing:
   tests exactly that case.
 - Messages are injected with a note that they came from **another agent, not the
   user** — an agent should say what arrived rather than acting on it silently.
+
+### Waiting for the reply: `tell --wait`
+
+A Codex pane does not wake on a poke, so a Codex agent that sends a question and
+ends its turn never sees the answer. `agentboard tell <name> --wait "..."` sends,
+then stays in the command until a message **from that agent** to you (or to all)
+lands, prints it, and marks it read. It exits 0 with the reply, or 124 after
+`--timeout` seconds (default 540, under the 600 s limit of a Claude Bash call).
+Flags go between the name and the text. Across machines the reply is matched by
+the peer's label and the sender's session name.
 
 ### Poking an idle session
 
@@ -1475,6 +1523,9 @@ exactly the failure this board exists to prevent.
 | `AGENT_BOARD_MSG_KEEP_SECS` | `86400` | how long messages live before `sweep` drops them |
 | `AGENT_BOARD_ANON_RETRY_SECS` | `60` | how often a session that drew `Anon` from a full pool looks for a free name |
 | `AGENT_BOARD_DELIVER_ON_STOP` | `1` | `0` stops messages being pushed at end of turn |
+| `AGENT_BOARD_COORDINATOR` | `[coordinator]` in the profile | the person whose absence `check` and `tell` report |
+| `AGENT_BOARD_COORDINATOR_WAIT` | `300` | seconds mail to a coordinator that is not busy may sit unanswered, with no turn since, before it counts as offline |
+| `AGENT_BOARD_WAIT_POLL` | `3` | how often `tell --wait` looks for the reply |
 | `AGENT_BOARD_POKE_CMD` | unset | run as `<cmd> <pid> <name> <socket>` to wake an idle target |
 | `AGENT_BOARD_POKE_TTL` | `14400` | how long a poke that could not land is tried again |
 | `AGENT_BOARD_CC_SESSIONS` | `~/.claude/sessions` | where Claude's own session metadata is read from |
