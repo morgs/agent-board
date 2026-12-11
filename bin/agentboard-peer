@@ -48,6 +48,9 @@ MSGS = os.path.join(BOARD, "messages")
 REMOTE = os.path.join(BOARD, "remote")
 MSG_KEEP = int(os.environ.get("AGENT_BOARD_MSG_KEEP_SECS", "86400"))
 LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+# A branch history row, as `agentboard _export` writes it after its H.
+HISTORY_KEYS = ("epoch", "pid", "session", "person", "name", "agent", "repo",
+                "branch", "scope", "event")
 
 
 def last_line(text):
@@ -142,7 +145,8 @@ def cmd_export(_args):
     me = c["local"]["label"]
     peers = {p["label"] for p in c["peers"]}
     out = {"label": me, "epoch": int(time.time()), "sessions": [], "claims": [],
-           "envs": [], "vault": [], "wins": [], "held": [], "messages": []}
+           "envs": [], "vault": [], "wins": [], "held": [], "history": [],
+           "messages": []}
     for f in board_lines():
         kind, rest = f[0], f[1:]
         if kind == "S" and len(rest) >= 8:
@@ -158,6 +162,8 @@ def cmd_export(_args):
             out["wins"].append(dict(zip(("day", "time", "who", "what"), rest)))
         elif kind == "G" and len(rest) >= 2:
             out["held"].append(dict(zip(("person", "epoch"), rest)))
+        elif kind == "H" and len(rest) >= 10:
+            out["history"].append(dict(zip(HISTORY_KEYS, rest)))
     # Only messages written here travel: one that arrived from a peer already has
     # an origin, and sending it on again is how a two-way relay loops.
     cutoff = time.time() - MSG_KEEP
@@ -263,6 +269,11 @@ def cmd_import(args):
     atomic_write(os.path.join(d, "held.tsv"), "".join(
         "\t".join(clean(h.get(k)) for k in ("person", "epoch")) + "\n"
         for h in data.get("held", [])))
+    # Which agent was on which branch over there, for `agentboard who`. A peer
+    # that runs an older board sends none, and the file is then empty.
+    atomic_write(os.path.join(d, "history.tsv"), "".join(
+        "\t".join(clean(h.get(k)) for k in HISTORY_KEYS) + "\n"
+        for h in data.get("history", [])))
     wd = os.path.join(d, "wins")
     days = {}
     for w in data.get("wins", []):

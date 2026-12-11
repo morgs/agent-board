@@ -65,6 +65,7 @@ MIT — see [`LICENSE`](./LICENSE).
       locks/              the deploy lock, the vault lease, the board lock (board.flock),
                           and session ends that wait for it (end.<pid>.<writer pid>)
       retired/            the person of each session that went, kept for the grace period
+      history/<day>.tsv   which session was on which branch, for `who` — kept 30 days
       theme               one line: which pack of names this machine uses
       themes.local/       packs written here — gitignored, override the shipped ones
       persons.local       session names pinned to a person — gitignored
@@ -172,6 +173,7 @@ classification cannot save you there.
     agentboard env free [<name>] | status
 
     agentboard whoami                  # my person and session name
+    agentboard who <branch|PR>         # which agents held that branch, live or gone
     agentboard theme [<name>]          # which pack of names agents are given
     agentboard theme --new <name>      # scaffold a pack of my own
 
@@ -814,6 +816,44 @@ whoever logged it.
 Wins are **not** injected at session start and not in `check`. They are for the pane
 that sits open, and for the human reading it — an agent that has to pay tokens to
 read that somebody else had a good afternoon is the wrong audience.
+
+## Who held a branch
+
+Every agent pushes to GitHub as the same user, so a PR cannot say which agent wrote
+it. The board can:
+
+    $ agentboard who 188
+    PR 188 is branch feat/tid-8302-edge-rollout
+    Thanos · brass-heron (codex)  mydev  deploy-auto-responder  live  last seen today 17:40 (1m ago)
+      scope: TID-8302 · join-form auto responder
+
+`who` takes a branch name, a PR number (`186` or `#186`) or a PR URL. A PR is turned
+into its head branch with one `gh pr view`, in the repo of the current directory or
+the one given with `--repo owner/name`; if gh cannot read it, `who` says so in one
+line. Then it lists each session that held the branch, in any repo, on every
+machine, newest first: person and name, agent, machine, repo (the checkout's
+directory name, so a worktree shows as itself), live or retired, when it was last
+seen, and its scope. A live session that has moved to another branch says so
+(`live, now on feat/x`). A peer whose mirror the relay has not refreshed is shown
+as `stale`.
+
+It reads three things and writes nothing:
+
+- **The session files** — the branch each session is on now.
+- **`history/<day>.tsv`** — a row each time a session is seen on a repo and branch:
+  when it claims, when it `hold`s, and on each file it writes (so an agent that
+  claimed in `main` and works in a worktree is recorded on the worktree's branch),
+  plus a last row when `sweep` drops the session. A session that stays put writes
+  again at most once an hour. `sweep` drops a day after
+  `AGENT_BOARD_HISTORY_KEEP_DAYS` (30).
+- **`remote/<label>/history.tsv`** — the same for each peer: its export carries the
+  newest row of each session on each branch, inside its keep window. A peer that runs
+  an older board sends none.
+
+So `who` knows a branch for 30 days after the last agent on it was seen, and only
+from the day this version reached that machine. A branch that an agent only ever
+touched from a shell (`git checkout` and `sed`, with no claim, hold or observed
+write there) is not seen.
 
 ## Messages
 
@@ -1521,6 +1561,7 @@ exactly the failure this board exists to prevent.
 | `AGENT_BOARD_PERSON_GRACE_SECS` | `86400` | how long a person stays claimed after its session goes; `0` turns the grace period off |
 | `AGENT_BOARD_LOCK_WAIT_SECS` | `5` | how long a process waits for the board lock before it writes nothing (`claim` exits 75) |
 | `AGENT_BOARD_MSG_KEEP_SECS` | `86400` | how long messages live before `sweep` drops them |
+| `AGENT_BOARD_HISTORY_KEEP_DAYS` | `30` | how many days of branch history `sweep` keeps for `who` |
 | `AGENT_BOARD_ANON_RETRY_SECS` | `60` | how often a session that drew `Anon` from a full pool looks for a free name |
 | `AGENT_BOARD_DELIVER_ON_STOP` | `1` | `0` stops messages being pushed at end of turn |
 | `AGENT_BOARD_COORDINATOR` | `[coordinator]` in the profile | the person whose absence `check` and `tell` report |

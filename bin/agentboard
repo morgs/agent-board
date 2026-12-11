@@ -54,6 +54,8 @@
 #   agentboard watch [secs]         the same, redrawn in place until ctrl-c
 #   agentboard sweep                drop dead/stale entries
 #   agentboard whoami               who I am on the board: "Peregrine · parser-fix"
+#   agentboard who <branch|PR>      which agents held that branch, live or gone, on every machine
+#                                 (a PR is N, #N or its URL; --repo owner/name, else this repo)
 #   agentboard theme [<name>]       which set of names agents are given
 #   agentboard theme --help         what switching does to live agents
 #   agentboard mine                 path to my own session file
@@ -77,6 +79,7 @@
 #      AGENT_BOARD_DONE_KEEP_SECS (3600), AGENT_BOARD_MSG_KEEP_SECS (86400),
 #      AGENT_BOARD_DELIVER_ON_STOP (1), AGENT_BOARD_POKE_CMD (unset),
 #      AGENT_BOARD_ANON_RETRY_SECS (60), AGENT_BOARD_PERSON_GRACE_SECS (86400),
+#      AGENT_BOARD_HISTORY_KEEP_DAYS (30),
 #      AGENT_BOARD_CC_SESSIONS (~/.claude/sessions — where Claude keeps its own
 #      per-session metadata; overridable so the tests stay self-contained).
 
@@ -90,6 +93,7 @@ PATHSD="$BOARD/paths"
 LOCKS="$BOARD/locks"
 WINS="$BOARD/wins"
 RETIRED="$BOARD/retired"           # persons still claimed for sessions that are gone
+HISTD="$BOARD/history"             # which session was on which branch, kept after it has gone
 DEPLOYLOCK="$BOARD/bin/deploylock"
 PEERCMD="$BOARD/bin/agentboard-peer"
 MACHINES="$BOARD/machines.local"   # optional: the peers this board is mirrored with
@@ -97,6 +101,8 @@ REMOTED="$BOARD/remote"            # their mirrors, written by the relay
 STALE_SECS="${AGENT_BOARD_STALE_SECS:-7200}"     # 2h without a heartbeat = presumed dead, unless its pid is still an agent
 DONE_KEEP_SECS="${AGENT_BOARD_DONE_KEEP_SECS:-3600}"
 MSG_KEEP_SECS="${AGENT_BOARD_MSG_KEEP_SECS:-86400}"
+HISTORY_KEEP_DAYS="${AGENT_BOARD_HISTORY_KEEP_DAYS:-30}"  # long enough to ask who did a PR that merged last month
+case "$HISTORY_KEEP_DAYS" in ''|*[!0-9]*) HISTORY_KEEP_DAYS=30 ;; esac
 WIN_KEEP_DAYS="${AGENT_BOARD_WIN_KEEP_DAYS:-14}"  # today plus the fourteen days before it, so a weekly review that slips a week still sees both weeks
 DELIVER_ON_STOP="${AGENT_BOARD_DELIVER_ON_STOP:-1}"
 ANON_RETRY_SECS="${AGENT_BOARD_ANON_RETRY_SECS:-60}"   # how often a session with no person looks for a free one
@@ -111,7 +117,7 @@ case "$PERSON_GRACE_SECS" in ''|*[!0-9]*) PERSON_GRACE_SECS=86400 ;; esac
 AB_RICH=0
 # Which agent's hook protocol we are speaking. Set by --codex on a hook-* call.
 AB_HOST=claude
-mkdir -p "$SESS" "$MSGS" "$READ" "$PATHSD" "$LOCKS" "$WINS" "$RETIRED" 2>/dev/null
+mkdir -p "$SESS" "$MSGS" "$READ" "$PATHSD" "$LOCKS" "$WINS" "$RETIRED" "$HISTD" 2>/dev/null
 
 now_h() { date +%Y-%m-%dT%H:%M:%S%z; }
 ago() {   # ago <iso8601> -> "4m" / "3h" / "2d", or "" if it will not parse
@@ -1301,6 +1307,8 @@ record_path() {   # record_path <path>
   rel=${p#"$repo"/}
   [ "$rel" = "$p" ] && return 2
   printf '%s\t%s\n' "$repo" "$rel" >> "$(paths_file "$pid")"
+  history_note "$me" "$repo" "$(branch_of "$repo")"
+  return 0
 }
 
 live_paths() {   # live_paths <pid> <repo> -> observed AND still uncommitted
@@ -2200,6 +2208,7 @@ cmd_claim() {
       # one record of who had the person: it stays, and there is no claim.
       if [ "$st" = DONE ]; then stopped=$(get_field "$f" epoch); else stopped=$(now_e); fi
       retire_person "$f" "$stopped" || { claim_kept_old "$f"; return 1; }
+      history_gone "$f"
       rm -f "$f"
       have=0
     elif [ "$st" != "ACTIVE" ]; then
@@ -2215,6 +2224,7 @@ cmd_claim() {
         had=$(person_of "$f")
       else
         retire_person "$f" "$(get_field "$f" epoch)" || { claim_kept_old "$f"; return 1; }
+        history_gone "$f"
         rm -f "$f"
         have=0
       fi
@@ -2292,6 +2302,7 @@ EOF
     # The file is in place: only now is the ledger entry it was matched in spent.
     claim_used "$CP_FILE"
   fi
+  history_note "$f" "$repo" "$branch"
   board_unlock
   printf '%s\n' "$f"
 }
@@ -2371,6 +2382,7 @@ cmd_hold() {
   set_field "$f" hold_since "$(now_h)"
   set_field "$f" repo "$repo"; set_field "$f" branch "$branch"
   touch_updated "$f"
+  history_note "$f" "$repo" "$branch"
   board_unlock
   printf 'holding %s @ %s\n' "$(basename "$repo")" "${branch:-?}"
   cmd_check
@@ -3266,6 +3278,9 @@ print_peer_entry() {   # print_peer_entry <peer_rows line>
 #   V pid holder file since                           the vault lease, if held
 #   W day time who what                               wins inside the keep window
 #   G person epoch                                    a person in its grace period here
+#   H epoch pid session person name agent repo branch scope event
+#                                                     branch history: the newest row of
+#                                                     each session on each branch
 cmd__export() {
   local f pid repo rb st sc p e w day
   grace_rows | awk -F'\037' '{ printf "G\t%s\t%s\n", $2, $1 }'
@@ -3300,7 +3315,27 @@ cmd__export() {
     [ -n "$cutoff" ] && [[ "$day" < "$cutoff" ]] && continue
     awk -F'\t' -v d="$day" 'NF>=3 {print "W\t" d "\t" $1 "\t" $2 "\t" $3}' "$w"
   done
+  history_latest
   return 0
+}
+
+# The newest history row of each session on each repo and branch, prefixed H:
+# what `who` needs, and a small part of the rows, so the relay can carry the
+# whole keep window on every pass.
+history_latest() {
+  local cutoff h
+  cutoff=$(days_ago "$HISTORY_KEEP_DAYS") || cutoff=""
+  set --
+  for h in "$HISTD"/*.tsv; do
+    [ -e "$h" ] || continue
+    [ -n "$cutoff" ] && [[ "$(basename "$h" .tsv)" < "$cutoff" ]] && continue
+    set -- "$@" "$h"
+  done
+  [ $# -gt 0 ] || return 0
+  awk -F'\t' 'NF >= 10 && $1 ~ /^[0-9]+$/ {
+      k = $2 SUBSEP $3 SUBSEP $7 SUBSEP $8
+      if (!(k in t) || $1 + 0 >= t[k] + 0) { t[k] = $1; r[k] = $0 } }
+    END { for (k in r) print "H\t" r[k] }' "$@"
 }
 
 cmd__resolve() {   # local names only: the relay asks on behalf of a peer
@@ -4028,6 +4063,184 @@ cmd_win() {
   printf 'Logged. That is %s today.\n' "$n"
 }
 
+# --- who -------------------------------------------------------------------
+# "Which agent did PR 186?" Every agent pushes as the same GitHub user, so the PR
+# cannot say. The board can: the session files say which branch each agent is on
+# now, the branch history says where the gone ones were, and each peer's mirror
+# says the same for that machine. Read only. No network, except the one
+# `gh pr view` that turns a PR into its branch.
+who_usage() {
+  printf 'usage: agentboard who <branch | PR number | #N | PR URL> [--repo owner/name]\n'
+  printf '  A PR is looked up with gh, in the repo of this directory or the --repo one.\n'
+  printf '  Branch history is kept %s days (AGENT_BOARD_HISTORY_KEEP_DAYS) on each machine.\n' "$HISTORY_KEEP_DAYS"
+}
+
+when_e() {   # when_e <epoch> -> "today 14:05 (3m ago)" / "Wed 9 Dec 14:05 (2d ago)"
+  local e=$1 d s a
+  case "$e" in ''|*[!0-9]*) printf '?'; return 0 ;; esac
+  d=$(date -r "$e" +%F 2>/dev/null || date -d "@$e" +%F 2>/dev/null)
+  if [ "$d" = "$(date +%F)" ]; then
+    s="today $(date -r "$e" +%H:%M 2>/dev/null || date -d "@$e" +%H:%M 2>/dev/null)"
+  else
+    s=$(date -r "$e" '+%a %e %b %H:%M' 2>/dev/null || date -d "@$e" '+%a %e %b %H:%M' 2>/dev/null)
+    s=$(printf '%s' "$s" | tr -s ' ')
+  fi
+  a=$(( $(now_e) - e )); [ "$a" -lt 0 ] && a=0
+  if [ "$a" -lt 86400 ]; then a=$(secs_h "$a"); else a="$(( a / 86400 ))d"; fi
+  printf '%s (%s ago)' "$s" "$a"
+}
+
+# One row per sighting of the branch:
+#   epoch machine key state person name agent repo scope now-on
+# key tells sessions apart (machine, pid, and the session id or the name), state
+# is live, retired or stale (a peer mirror the relay has not refreshed), and
+# now-on is the branch a live session has moved on to, if it has.
+who_rows() {   # who_rows <branch>
+  local br=$1 me f pid sid st ep cur l h cutoff
+  me=$(local_label); [ -n "$me" ] || me=$(hostname -s 2>/dev/null || hostname)
+  # This machine's session files: live, or marked done and not swept yet.
+  for f in "$SESS"/*.md; do
+    [ -e "$f" ] || continue
+    [ "$(get_field "$f" branch)" = "$br" ] || continue
+    pid=$(get_field "$f" pid); sid=$(get_field "$f" session)
+    st=retired; is_live "$f" && st=live
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\n' "$(get_field "$f" epoch)" "$me" \
+      "$me/$pid/${sid:--}" "$st" "$(person_of "$f")" "$(name_of "$f")" "$(get_field "$f" agent)" \
+      "$(basename "$(get_field "$f" repo)")" "$(get_field "$f" scope)" | tr '\r' ' '
+  done
+  # This machine's history, inside the keep window.
+  cutoff=$(days_ago "$HISTORY_KEEP_DAYS") || cutoff=""
+  set --
+  for h in "$HISTD"/*.tsv; do
+    [ -e "$h" ] || continue
+    [ -n "$cutoff" ] && [[ "$(basename "$h" .tsv)" < "$cutoff" ]] && continue
+    set -- "$@" "$h"
+  done
+  # One awk pass makes it one row per session: its newest on the branch, and the
+  # branch of its newest row of all, which is where it went next. The session
+  # file's branch cannot say that: it is the directory the session claimed in,
+  # and an agent that claimed in main and writes in a worktree is not on main.
+  if [ $# -gt 0 ]; then
+    awk -F'\t' -v b="$br" 'NF >= 10 && $1 ~ /^[0-9]+$/ {
+        k = $2 "\t" $3
+        if (!(k in lt) || $1 + 0 >= lt[k] + 0) { lt[k] = $1; lb[k] = $8 }
+        if ($8 == b && (!(k in t) || $1 + 0 >= t[k] + 0)) { t[k] = $1; r[k] = $0 } }
+      END { for (k in r) print r[k] "\t" lb[k] }' "$@" \
+    | while IFS=$'\t' read -r ep pid sid person name agent repo _ scope _ last; do
+        st=retired; cur=-
+        f="$SESS/$pid.md"
+        if [ -f "$f" ] && [ "$(get_field "$f" session)" = "$sid" ] && is_live "$f"; then
+          st=live; [ "$last" = "$br" ] || cur=$last
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ep" "$me" "$me/$pid/$sid" "$st" \
+          "$person" "$name" "$agent" "$repo" "$scope" "${cur:--}"
+      done
+  fi
+  # Each peer's mirror: its live sessions, and its history. A mirror the relay
+  # has not refreshed still says who held the branch; it cannot say who is live.
+  for l in $(peer_labels); do
+    [ -d "$REMOTED/$l" ] || continue
+    local fresh=0 live=stale
+    peer_fresh "$l" && { fresh=1; live=live; }
+    if [ -f "$REMOTED/$l/sessions.tsv" ]; then
+      awk -F'\t' -v b="$br" -v l="$l" -v st="$live" '
+        FILENAME ~ /beats\.tsv$/ { beat[$1] = $2; next }
+        NF >= 9 && $7 == b {
+          printf "%s\t%s\t%s/%s/%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\n", ($1 in beat) ? beat[$1] : 0, l, l, $1, $3, st, $2, $3, $4, $6, $8 }' \
+        "$REMOTED/$l/beats.tsv" "$REMOTED/$l/sessions.tsv" 2>/dev/null
+    fi
+    if [ -f "$REMOTED/$l/history.tsv" ]; then
+      awk -F'\t' -v b="$br" -v l="$l" -v fresh="$fresh" '
+        FILENAME ~ /sessions\.tsv$/ { if (fresh) live[$1 "/" $3] = 1; next }
+        NF >= 10 && $1 ~ /^[0-9]+$/ {
+          k = $2 "/" $5
+          if (!(k in lt) || $1 + 0 >= lt[k] + 0) { lt[k] = $1; lb[k] = $8 }
+          if ($8 == b && (!(k in t) || $1 + 0 >= t[k] + 0)) { t[k] = $1; r[k] = $0 } }
+        END {
+          for (k in r) {
+            split(r[k], c, "\t")
+            st = (k in live) ? "live" : "retired"
+            cur = (k in live && lb[k] != b) ? lb[k] : "-"
+            printf "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c[1], l, l, k, st, c[4], c[5], c[6], c[7], c[9], cur } }' \
+        "$REMOTED/$l/sessions.tsv" "$REMOTED/$l/history.tsv" 2>/dev/null
+    fi
+  done
+}
+
+cmd_who() {
+  local arg="" ghrepo="" ref="" br out n
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) who_usage; return 0 ;;
+      -R|--repo) [ $# -ge 2 ] || { who_usage >&2; return 1; }; ghrepo=$2; shift ;;
+      --repo=*) ghrepo=${1#--repo=} ;;
+      -*) printf 'agentboard who: unknown option %s\n' "$1" >&2; who_usage >&2; return 1 ;;
+      *) [ -z "$arg" ] || { who_usage >&2; return 1; }; arg=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$arg" ] || { who_usage >&2; return 1; }
+  # A PR: its number, #number, or its URL (a tab of it too: /files, /commits).
+  case "$arg" in
+    http://*|https://*)
+      ref=$(printf '%s' "$arg" | sed -n 's#^\(https*://[^/]*/[^/]*/[^/]*/pull/[0-9][0-9]*\).*#\1#p')
+      [ -n "$ref" ] || { printf 'agentboard who: %s is not a pull request URL\n' "$arg" >&2; return 1; } ;;
+    *) n=${arg#\#}
+       case "$n" in ''|*[!0-9]*) ;; *) ref=$n ;; esac ;;
+  esac
+  if [ -n "$ref" ]; then
+    command -v gh >/dev/null 2>&1 || { printf 'agentboard who: gh is not installed, so PR %s cannot be looked up; give the branch name instead.\n' "$arg" >&2; return 1; }
+    if ! out=$(gh pr view "$ref" ${ghrepo:+--repo "$ghrepo"} --json headRefName,headRepository \
+                 -q '.headRefName' 2>&1); then
+      printf 'agentboard who: gh could not read PR %s: %s\n' "$arg" \
+        "$(printf '%s\n' "$out" | grep . | tail -1)" >&2
+      return 1
+    fi
+    br=$(printf '%s' "$out" | tr -d '\r' | grep . | tail -1)
+    [ -n "$br" ] || { printf 'agentboard who: gh gave no head branch for PR %s\n' "$arg" >&2; return 1; }
+    printf 'PR %s is branch %s\n' "$arg" "$br"
+  else
+    br=$arg
+  fi
+
+  # One line per session: its newest sighting, live over anything else.
+  out=$(who_rows "$br" | awk -F'\t' '
+    $1 ~ /^[0-9]+$/ {
+      k = $3
+      if ($4 == "live") live[k] = 1
+      if ($4 == "live" && $10 != "-") on[k] = $10
+      if (!(k in t) || $1 + 0 > t[k] + 0) { t[k] = $1; r[k] = $0 } }
+    END {
+      for (k in r) {
+        split(r[k], c, "\t")
+        for (i = 1; i <= 10; i++) if (c[i] == "") c[i] = "-"
+        st = (k in live) ? "live" : c[4]
+        if (st == "live" && (k in on)) st = "live, now on " on[k]
+        print c[1] "\t" c[2] "\t" st "\t" c[5] "\t" c[6] "\t" c[7] "\t" c[8] "\t" c[9] } }' \
+    | sort -t$'\t' -k1,1nr)
+  if [ -z "$out" ]; then
+    # History starts the day a machine first ran a board that writes it: say so,
+    # or "the last 30 days" claims a month nobody recorded.
+    local first; first=$(ls "$HISTD" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.tsv$' | sort | head -1)
+    first=${first%.tsv}
+    printf 'No board session held branch %s in the last %s days (branch history is kept %s days on each machine; %s).\n' \
+      "$br" "$HISTORY_KEEP_DAYS" "$HISTORY_KEEP_DAYS" "${first:+here it starts on $first}${first:-here it has no rows yet}"
+    return 1
+  fi
+  local ep mach st person name agent repo scope who
+  while IFS=$'\t' read -r ep mach st person name agent repo scope; do
+    case "$person" in '-') person="" ;; esac
+    case "$name" in '-') name="" ;; esac
+    who=$person
+    [ -n "$name" ] && who="${who:+$who · }$name"
+    printf '%s (%s)  %s  %s  %s  last seen %s\n' "${who:-?}" "${agent:-?}" "$mach" "${repo:-?}" "$st" "$(when_e "$ep")"
+    case "$scope" in ''|'-') ;; *) printf '  scope: %s\n' "$scope" ;; esac
+  done <<EOF
+$out
+EOF
+  return 0
+}
+
 # Asked for by a human at a keyboard, so it renders the way the board does: wrapped,
 # with a hanging indent, nothing cut. The old one-line-per-win layout was fine when
 # this was a debugging aid; it is now the surface the day gets read out from, and a
@@ -4671,7 +4884,57 @@ retire_person() {   # retire_person <session file> <epoch it stopped looking liv
 # Sweep's use of it: the session file goes only when its claim is safe. One that
 # stays is tried again by the next sweep.
 retire_and_drop() {   # retire_and_drop <session file> <epoch it stopped looking live>
-  if retire_person "$1" "$2"; then rm -f "$1"; SW_S=$((SW_S+1)); else SW_F=$((SW_F+1)); fi
+  if retire_person "$1" "$2"; then history_gone "$1"; rm -f "$1"; SW_S=$((SW_S+1)); else SW_F=$((SW_F+1)); fi
+}
+
+# --- branch history --------------------------------------------------------
+# A session file says which branch its agent is on now, and goes with the
+# session. `who` needs the branch after that: the PR is reviewed, or merged, when
+# the agent that wrote it has long gone. So each time a session is seen on a
+# repo and branch, a row goes into history/<day>.tsv, and one more when the
+# session goes, with its last heartbeat. A session that stays where it is writes
+# again at most once an hour, and then only when it does something.
+# The branch comes from where the agent works: the directory it claimed in, the
+# checkout it holds, and the repo of each file it writes. A worktree is its own
+# repo there, so an agent that claimed in main and writes in a worktree is
+# recorded on the worktree's branch.
+# Best effort, always: a row that is not written costs `who` an answer, and
+# never a claim, a hook or a sweep.
+# Row: epoch pid session person name agent repo branch scope event
+history_note() {   # history_note <session file> [repo] [branch] [epoch] [event: seen|gone]
+  local f=$1 repo=${2:-} branch=${3:-} ep=${4:-} ev=${5:-seen} hf pid sid row key last
+  local person name agent scope
+  in_sandbox && return 0
+  [ -f "$f" ] || return 0
+  [ -n "$repo" ] || repo=$(get_field "$f" repo)
+  [ -n "$branch" ] || branch=$(get_field "$f" branch)
+  case "$repo" in ''|'-') return 0 ;; esac
+  case "$branch" in ''|'-'|HEAD) return 0 ;; esac
+  case "$ep" in ''|*[!0-9]*) ep=$(now_e) ;; esac
+  pid=$(get_field "$f" pid); [ -n "$pid" ] || return 0
+  sid=$(get_field "$f" session); person=$(person_of "$f"); name=$(name_of "$f")
+  agent=$(get_field "$f" agent); scope=$(get_field "$f" scope)
+  # No field is empty: a reader splits on tabs with `read`, which runs two together.
+  row=$(printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' "$pid" "${sid:--}" \
+    "${person:--}" "${name:--}" "${agent:--}" "$(basename "$repo")" \
+    "$branch" "${scope:--}" "$ev" | tr '\t\r\n' '   ' | tr '\037' '\t')
+  hf="$HISTD/$(date +%F).tsv"
+  if [ "$ev" = seen ] && [ -f "$hf" ]; then
+    # The same session, place, name and scope as its last row, inside the hour:
+    # nothing new to say.
+    key=$(printf '%s' "$row" | cut -f1,2,4,6,7,8)
+    last=$(awk -F'\t' -v p="$pid" '$2 == p { l = $0 } END { print l }' "$hf" 2>/dev/null)
+    if [ -n "$last" ] && [ "$(printf '%s' "$last" | cut -f2,3,5,7,8,9)" = "$key" ] \
+       && [ $(( ep - ${last%%$'\t'*} )) -lt 3600 ] 2>/dev/null; then
+      return 0
+    fi
+  fi
+  printf '%s\t%s\n' "$ep" "$row" >> "$hf" 2>/dev/null
+  return 0
+}
+# A session file is about to go: its last row, at its last heartbeat.
+history_gone() {   # history_gone <session file>
+  history_note "$1" "" "" "$(get_field "$1" epoch)" gone
 }
 
 cmd_sweep() {
@@ -4798,6 +5061,16 @@ cmd_sweep() {
       rm -rf "$rd"
     fi
   done
+  # Branch history goes after its own keep window, by the day in its file name.
+  local hcut; hcut=$(days_ago "$HISTORY_KEEP_DAYS") || hcut=""
+  if [ -n "$hcut" ]; then
+    for f in "$HISTD"/*.tsv; do
+      [ -e "$f" ] || continue
+      local hday; hday=$(basename "$f" .tsv)
+      case "$hday" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) continue ;; esac
+      [ "$hday" \< "$hcut" ] && rm -f "$f"
+    done
+  fi
   local cutoff; cutoff=$(days_ago "$WIN_KEEP_DAYS") || cutoff=""
   if [ -n "$cutoff" ]; then
     for f in "$WINS"/*.*; do
@@ -6096,6 +6369,7 @@ case "$sub" in
   board)      cmd_board ;;
   env)        cmd_env "$@" ;;
   whoami)     cmd_whoami "$@" ;;
+  who)        cmd_who "$@" ;;
   theme)      cmd_theme "$@" ;;
   workspace)  cmd_workspace "$@" ;;
   win)        cmd_win "$@" ;;

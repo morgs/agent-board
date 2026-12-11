@@ -10,6 +10,8 @@ wins/
 pokes/
 # The persons of sessions that went, kept for the grace period.
 retired/
+# Which session was on which branch, for `agentboard who`.
+history/
 
 # Written by every install as the pre-edit undo. Once history is tracked, git is
 # the durable one; this stays local for the edit that is not committed yet.
