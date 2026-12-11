@@ -94,7 +94,8 @@ ab "$A" claim --pid $$ --agent claude --cwd "$R" --name writer --scope 'TID-2 ·
 printf 'y\n' > "$T/app-two/two.txt"
 (cd "$R" && ab "$A" editing "$T/app-two/two.txt" >/dev/null)
 out=$(cd "$T" && ab "$A" who feat/two)
-want 'the writer is found on the branch it wrote on' 'writer (claude)  alpha  app-two  live' "$out"
+want 'the writer is found on the branch it wrote on' 'writer (claude)  alpha  app-two  live  last seen' "$out"
+wantnot 'and is not said to have moved to its claim branch' 'now on main' "$out"
 wantnot 'its claim directory does not decide it'     'north-willow' "$out"
 out=$(cd "$T" && ab "$A" who main)
 want 'and its claim on main is there too'           'writer (claude)' "$out"
@@ -144,6 +145,7 @@ want 'says no session held it, and the retention' 'No board session held branch 
 check 'exits 1' "$rc" 1
 out=$(cd "$T" && AGENT_BOARD_HISTORY_KEEP_DAYS=7 ab "$A" who feat/nobody 2>&1)
 want 'the retention is the setting' 'in the last 7 days' "$out"
+want 'and the day history starts here' "here it starts on $(date +%F)" "$out"
 old=$(date -v-40d +%F 2>/dev/null || date -d '-40 days' +%F)
 printf '%s\t4242\t-\tOld\told-fern\tcodex\tapp\tfeat/old\tancient\tseen\n' "$(( $(date +%s) - 40*86400 ))" > "$A/history/$old.tsv"
 out=$(cd "$T" && ab "$A" who feat/old 2>&1)
@@ -151,6 +153,23 @@ want 'a row past the window is not used' 'No board session held branch feat/old'
 ab "$A" sweep >/dev/null 2>&1
 [ -f "$A/history/$old.tsv" ] && { fail=$((fail+1)); echo '  FAIL  sweep kept a history day past the window'; } \
   || { pass=$((pass+1)); echo '  ok    sweep drops a history day past the window'; }
+
+out=$(cd "$T" && AGENT_BOARD_DIR="$T/empty" "$AB" who feat/nobody 2>&1)
+want 'a board with no history says so' 'here it has no rows yet' "$out"
+
+echo
+echo 'a branch held for weeks stays fast'
+now=$(date +%s)
+for i in $(seq 1 1000); do
+  printf '%s\t%s\t-\tBusy\tlong-haul\tcodex\tapp\tfeat/long\tthe long one\tseen\n' "$(( now - i * 600 ))" "$(( 50000 + i % 3 ))"
+done > "$A/history/$(date +%F).long.tsv"
+mv "$A/history/$(date +%F).long.tsv" "$A/history/$(date -v-1d +%F 2>/dev/null || date -d '-1 day' +%F).tsv"
+t0=$(date +%s)
+out=$(cd "$T" && ab "$A" who feat/long)
+t1=$(date +%s)
+check 'a thousand rows make one line per session' "$(printf '%s\n' "$out" | grep -c 'long-haul')" 3
+yes_() { if eval "$2"; then pass=$((pass+1)); printf '  ok    %s\n' "$1"; else fail=$((fail+1)); printf '  FAIL  %s\n' "$1"; fi; }
+yes_ "in under 3 seconds (took $(( t1 - t0 ))s)" '[ $(( t1 - t0 )) -lt 3 ]'
 
 echo
 echo 'read only'

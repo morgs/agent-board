@@ -4116,14 +4116,21 @@ who_rows() {   # who_rows <branch>
     [ -n "$cutoff" ] && [[ "$(basename "$h" .tsv)" < "$cutoff" ]] && continue
     set -- "$@" "$h"
   done
+  # One awk pass makes it one row per session: its newest on the branch, and the
+  # branch of its newest row of all, which is where it went next. The session
+  # file's branch cannot say that: it is the directory the session claimed in,
+  # and an agent that claimed in main and writes in a worktree is not on main.
   if [ $# -gt 0 ]; then
-    awk -F'\t' -v b="$br" 'NF >= 10 && $8 == b' "$@" \
-    | while IFS=$'\t' read -r ep pid sid person name agent repo _ scope _; do
+    awk -F'\t' -v b="$br" 'NF >= 10 && $1 ~ /^[0-9]+$/ {
+        k = $2 "\t" $3
+        if (!(k in lt) || $1 + 0 >= lt[k] + 0) { lt[k] = $1; lb[k] = $8 }
+        if ($8 == b && (!(k in t) || $1 + 0 >= t[k] + 0)) { t[k] = $1; r[k] = $0 } }
+      END { for (k in r) print r[k] "\t" lb[k] }' "$@" \
+    | while IFS=$'\t' read -r ep pid sid person name agent repo _ scope _ last; do
         st=retired; cur=-
         f="$SESS/$pid.md"
         if [ -f "$f" ] && [ "$(get_field "$f" session)" = "$sid" ] && is_live "$f"; then
-          st=live; cur=$(get_field "$f" branch)
-          [ "$cur" = "$br" ] && cur=-
+          st=live; [ "$last" = "$br" ] || cur=$last
         fi
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ep" "$me" "$me/$pid/$sid" "$st" \
           "$person" "$name" "$agent" "$repo" "$scope" "${cur:--}"
@@ -4144,11 +4151,17 @@ who_rows() {   # who_rows <branch>
     fi
     if [ -f "$REMOTED/$l/history.tsv" ]; then
       awk -F'\t' -v b="$br" -v l="$l" -v fresh="$fresh" '
-        FILENAME ~ /sessions\.tsv$/ { if (fresh) { live[$1 "/" $3] = 1; on[$1 "/" $3] = $7 }; next }
-        NF >= 10 && $8 == b {
-          k = $2 "/" $5; st = (k in live) ? "live" : "retired"
-          cur = (k in live && on[k] != b) ? on[k] : "-"
-          printf "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1, l, l, k, st, $4, $5, $6, $7, $9, cur }' \
+        FILENAME ~ /sessions\.tsv$/ { if (fresh) live[$1 "/" $3] = 1; next }
+        NF >= 10 && $1 ~ /^[0-9]+$/ {
+          k = $2 "/" $5
+          if (!(k in lt) || $1 + 0 >= lt[k] + 0) { lt[k] = $1; lb[k] = $8 }
+          if ($8 == b && (!(k in t) || $1 + 0 >= t[k] + 0)) { t[k] = $1; r[k] = $0 } }
+        END {
+          for (k in r) {
+            split(r[k], c, "\t")
+            st = (k in live) ? "live" : "retired"
+            cur = (k in live && lb[k] != b) ? lb[k] : "-"
+            printf "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c[1], l, l, k, st, c[4], c[5], c[6], c[7], c[9], cur } }' \
         "$REMOTED/$l/sessions.tsv" "$REMOTED/$l/history.tsv" 2>/dev/null
     fi
   done
@@ -4206,8 +4219,12 @@ cmd_who() {
         print c[1] "\t" c[2] "\t" st "\t" c[5] "\t" c[6] "\t" c[7] "\t" c[8] "\t" c[9] } }' \
     | sort -t$'\t' -k1,1nr)
   if [ -z "$out" ]; then
-    printf 'No board session held branch %s in the last %s days (branch history is kept %s days on each machine).\n' \
-      "$br" "$HISTORY_KEEP_DAYS" "$HISTORY_KEEP_DAYS"
+    # History starts the day a machine first ran a board that writes it: say so,
+    # or "the last 30 days" claims a month nobody recorded.
+    local first; first=$(ls "$HISTD" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.tsv$' | sort | head -1)
+    first=${first%.tsv}
+    printf 'No board session held branch %s in the last %s days (branch history is kept %s days on each machine; %s).\n' \
+      "$br" "$HISTORY_KEEP_DAYS" "$HISTORY_KEEP_DAYS" "${first:+here it starts on $first}${first:-here it has no rows yet}"
     return 1
   fi
   local ep mach st person name agent repo scope who
