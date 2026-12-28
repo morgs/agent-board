@@ -1008,18 +1008,22 @@ means it cannot be poked at all (no pane, or an agent the poke does not know). `
   one has a dialog open. A failed `get` or `read`, or a state herdr does not know,
   exits 75. An agent whose input box it does not know (not Claude or Codex) exits 1.
 - `herdr agent prompt` types a line and presses Enter, so it would send the text the
-  human has half typed. So it pokes only a pane whose screen ends, byte for byte, in
-  the empty box that agent draws; only the free text in it may vary. For Claude: a
-  rule (its colour follows the permission mode; the session name may sit in it), the
-  row `❯` and a no-break space, alone or with a dim suggestion, then a rule, with only
-  the `⏵⏵` mode row below it (its mode, then the fields Claude adds: shells, the PR,
-  `esc to interrupt`). For Codex, the last rows on screen: a blank row on the
-  box colour, the `›` row with the dim placeholder, a blank row, the status row
-  (model, then ` · ` separators in their colour), and the shortcuts row with or
-  without its warning hint. Anything else exits 75 and the board waits: a draft,
-  a dialog, a cursor, any other style or reset, or a version of the agent that draws
+  human has half typed. So it pokes only a pane whose screen ends, style for style, in
+  the empty box that agent draws; only the free text in it and the colours may vary,
+  since a theme or a new version changes those. A suggestion is told from a draft by
+  its dim style, never by a colour. For Claude: a rule (the session name may sit in
+  it), the row `❯` and a no-break space, alone or with a dim suggestion, then a rule,
+  with only the `⏵⏵` mode row below it (its mode, then the fields Claude adds:
+  counts of what runs, the PR, `esc to interrupt`), whose text is compared without its colours.
+  For Codex, the last rows on screen: a blank row on the box colour, the `›` row with
+  the dim placeholder, a blank row, the status row (model, then coloured ` · `
+  separators), and the shortcuts row with or without its goal and warning hints.
+  Anything else exits 75 and the board waits: a draft, a dialog, a cursor, any other
+  style or reset, Claude in manual or plan mode, or a version of the agent that draws
   its box another way. A new version that changes the box stops the pokes until the
-  template is updated; it does not send a draft. One gap stays open: the screen is
+  template is updated; it does not send a draft. `test/screens/` holds captured
+  screens: add one when a version changes the box (`herdr agent read <pane> --source
+  visible --format ansi`, the bottom rows, with names and paths taken out). One gap stays open: the screen is
   read once and the prompt sent after it, so text typed in between is sent with the
   poke. Only a herdr prompt that types into an empty box only can close it.
 

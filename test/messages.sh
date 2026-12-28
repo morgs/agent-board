@@ -209,6 +209,17 @@ AGENT_BOARD_POKE_CMD=$LATER "$AB" tell dozing 'left overnight' >/dev/null 2>&1
 echo 1 > "$AGENT_BOARD_DIR/pokes/$IDLE"
 AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
 check 'past the TTL: dropped, not poked' "$(cat "$AGENT_BOARD_DIR/poked")$(ls "$AGENT_BOARD_DIR/pokes")" ""
+# a tick killed part way through (the Stop hook at its timeout) loses no poke
+AGENT_BOARD_POKE_CMD=$LATER "$AB" tell dozing 'the tick died' >/dev/null 2>&1
+sleep 0 & DEADTICK=$!; wait "$DEADTICK"
+mv "$AGENT_BOARD_DIR/pokes/$IDLE" "$AGENT_BOARD_DIR/pokes/$IDLE.try.$$"
+AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
+check 'an entry a live tick holds is left to it' "$(cat "$AGENT_BOARD_DIR/poked")$(ls "$AGENT_BOARD_DIR/pokes")" "$IDLE.try.$$"
+mv "$AGENT_BOARD_DIR/pokes/$IDLE.try.$$" "$AGENT_BOARD_DIR/pokes/$IDLE.try.$DEADTICK"
+date +%s > "$AGENT_BOARD_DIR/pokes/$DEADTICK.try.$DEADTICK"
+AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
+has   'an entry a dead tick held is poked' "$(cat "$AGENT_BOARD_DIR/poked")" "$IDLE dozing"
+check 'and leaves the queue, with that of a session that ended' "$(ls "$AGENT_BOARD_DIR/pokes" 2>/dev/null)" ""
 
 echo
 echo 'a Codex target is poked too'
@@ -438,6 +449,22 @@ agentinfo codex working
 codex_screen "$PLACEHOLDER"
 check 'a working Codex: not poked, exit 75' "$(poke)" "75/"
 agentinfo codex idle
+# Screens captured from live panes (Claude Code 2.1.358, Codex 0.180.0), cut to the
+# rows at the bottom: <agent>-empty* is an empty box, <agent>-no-* is anything else
+# a pane can show while herdr calls it idle.
+for f in "$(dirname "${BASH_SOURCE[0]}")"/screens/*.ansi; do
+  n=$(basename "$f" .ansi); agentinfo "${n%%-*}" idle
+  cp "$f" "$AGENT_BOARD_DIR/screen"
+  case "$n" in *-empty*) want=$POKED ;; *) want="75/" ;; esac
+  check "captured screen $n" "$(poke)" "$want"
+  # the same screen in another theme, then in the 16 terminal colours
+  sed -E $'s/\033\\[([34])8;2;[0-9]+;[0-9]+;[0-9]+m/\033[\\18;2;1;2;3m/g' "$f" > "$AGENT_BOARD_DIR/screen"
+  check "  in another theme" "$(poke)" "$want"
+  sed -E $'s/\033\\[([34])8;2;[0-9]+;[0-9]+;[0-9]+m/\033[\\14m/g' "$f" > "$AGENT_BOARD_DIR/screen"
+  check "  in terminal colours" "$(poke)" "$want"
+done
+agentinfo codex idle
+codex_screen "$PLACEHOLDER"
 # A Codex app-server daemon carries the pane that started it, not each session's:
 # no poke, exit 1 (no pane), even with a clear box. It is the subcommand, the first
 # argument that is neither an option nor an option's value.

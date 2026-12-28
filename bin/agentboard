@@ -3410,6 +3410,20 @@ cmd__repoke() {
   in_sandbox && return 0
   [ -d "$POKES" ] || return 0
   local pcmd f pid since try st name sock now rc
+  # A tick killed part way (the Stop hook has a timeout) leaves the entry it had
+  # taken under its own name. Put such an entry back, or drop it when its session
+  # is gone. Only a dead owner loses its claim. No forks for a live one.
+  for f in "$POKES"/*.try.*; do
+    [ -e "$f" ] || continue
+    pid=${f##*/}; pid=${pid%%.*}; try=${f##*.}
+    case "$pid$try" in *[!0-9]*) continue ;; esac
+    kill -0 "$try" 2>/dev/null && continue
+    if [ -f "$SESS/$pid.md" ] && [ ! -e "$POKES/$pid" ]; then
+      mv "$f" "$POKES/$pid" 2>/dev/null
+    else
+      rm -f "$f"
+    fi
+  done
   pcmd=$(poke_cmd); now=$(now_e)
   for f in "$POKES"/*; do
     [ -e "$f" ] || continue
