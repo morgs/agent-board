@@ -1,0 +1,5 @@
+[0m[38;2;168;168;168m  @ for file paths[0m        [0m[38;2;168;168;168mshift+↑/↓ to change effort         ctrl+v to paste images[0m
+  [0m[38;2;168;168;168m/btw for side question  ctrl+o to see full transcript      alt+p to switch model[0m
+  [0m[38;2;168;168;168mshift+← to select text  ctrl+t to toggle tasks             ctrl+s to stash prompt[0m
+[0m[38;2;168;168;168m  ctrl+] to open the      \ then enter to add a line         ctrl+g to edit in $EDITOR[0m
+  [0m[38;2;168;168;168mlink at the cursor                                         /keybindings to customize[0m

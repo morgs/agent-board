@@ -3409,7 +3409,25 @@ cmd__repoke() {
   # failure drops the entry: the queue waits for a tick outside.
   in_sandbox && return 0
   [ -d "$POKES" ] || return 0
-  local pcmd f pid since try st name sock now rc
+  local pcmd f pid since try st name sock now rc gone=()
+  # A tick killed part way (the Stop hook has a timeout) leaves the entry it had
+  # taken under its own name. Put such an entry back, or drop it when its session
+  # is gone. Only a dead owner loses its claim. No forks for a live one.
+  for f in "$POKES"/*.try.*; do
+    [ -e "$f" ] || continue
+    pid=${f##*/}; pid=${pid%%.*}; try=${f##*.}
+    case "$pid$try" in *[!0-9]*) continue ;; esac
+    kill -0 "$try" 2>/dev/null && continue
+    # Of several for one session, the newest counts: the TTL runs from it.
+    since=0; now=0
+    read -r since < "$f" 2>/dev/null; read -r now 2>/dev/null < "$POKES/$pid"
+    if [ -f "$SESS/$pid.md" ] && [ "${since:-0}" -gt "${now:-0}" ] 2>/dev/null; then
+      mv "$f" "$POKES/$pid" 2>/dev/null
+    else
+      gone+=("$f")
+    fi
+  done
+  [ ${#gone[@]} = 0 ] || rm -f "${gone[@]}"
   pcmd=$(poke_cmd); now=$(now_e)
   for f in "$POKES"/*; do
     [ -e "$f" ] || continue

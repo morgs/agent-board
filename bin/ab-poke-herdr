@@ -66,8 +66,10 @@ case "$status" in
 esac
 
 # A poke presses Enter on whatever is in the input box, so it goes only to a pane
-# whose box is, byte for byte, the empty box this agent draws; only the free text
-# in it may vary (a placeholder, a session name, the footer's model and path).
+# whose box is the empty box this agent draws, style for style. The free text in it
+# may vary (a placeholder, a session name, the footer's model and path), and so may
+# every colour: a theme or a new version changes those. What tells a placeholder from
+# a draft is that it is dim, which no theme changes; a coloured row is a draft.
 # Anything else - a draft, a dialog, a cursor, another style or reset, a version
 # that draws its box another way - is 75, and the board tries again later.
 # The box must be the last thing on screen, so an older box higher up does not count.
@@ -89,35 +91,43 @@ screen=$("$herdr" agent read "$pane" --source visible --format ansi 2>/dev/null)
 printf '%s\n' "$screen" | LC_ALL=C awk -v agent="$agent" '
   BEGIN {
     E = "\033[[]"                               # the start of a style: ESC [
-    T = "[^\033]"                               # one character that is not a style
+    F = "\001"; B = "\002"                       # any text colour, any box colour
+    T = "[^\033\001\002]"                       # one character that is not a style
     R = "\342\224\200"                          # ─
     dot = "\302\267"                             # ·
-    rgb = E "38;2;[0-9]+;[0-9]+;[0-9]+m"
-    rule = "^" E "0m" rgb
-    rule_top = rule "(" R ")+(( " T "* " R ")?|" E "0m" rgb E "48;2;[0-9]+;[0-9]+;[0-9]+m " T "* " E "0m" rgb R ")" E "0m$"
-    rule_bot = rule "(" R ")+" E "0m$"
-    prompt_c = "^\342\235\257\302\240(" E "0m(" E "2m" T "*" E "0m)?)?$"
-    bg = E "48;2;52;52;52m"
-    pad = "^" E "0m" bg " +" E "0m$"
-    prompt_x = "^" E "0m" E "1m" bg "\342\200\272" E "0m" bg " " E "0m" E "2m" bg T "*" E "0m" bg " +" E "0m$"
-    sep = E "38;2;118;131;140m " dot " " E "0m"
-    status = "^  " E "0m" E "38;2;246;226;183m" T "+" E "0m(" sep rgb T "+" E "0m)+$"
-    key = E "0m" E "1m" E "38;2;179;201;215m"
-    grey = E "0m" E "38;2;118;131;140m"
-    warn = " +\342\232\240 " E "0m" E "38;2;196;167;103m[0-9]+ warnings?" grey " " dot " " key "f2" grey " to view"
-    keys = "^  " key "\342\206\220" grey " for agents " dot " " key "[?]" grey " for shortcuts(" warn ")?" E "0m$"
-    # the Claude footer: the mode row, then the fields it may add after " · "
-    # (running shells, the PR, esc to interrupt), each in the style it draws
-    G = E "0m" E "38;2;153;153;153m"
+    Z = E "0m"
+    # the colour codes: true colour, the 256 palette, and the 16 of the terminal
+    fg = E "(38;2;[0-9]+;[0-9]+;[0-9]+|38;5;[0-9]+|3[0-7]|9[0-7])m"
+    bg = E "(48;2;[0-9]+;[0-9]+;[0-9]+|48;5;[0-9]+|4[0-7]|10[0-7])m"
+    rule = "^" Z F
+    rule_top = rule "(" R ")+(( " T "* " R ")?|" Z F B " " T "* " Z F R ")" Z "$"
+    rule_bot = rule "(" R ")+" Z "$"
+    prompt_c = "^\342\235\257\302\240(" Z "(" E "2m" T "*" Z ")?)?$"
+    box = F "?" B
+    pad = "^" Z box " +" Z "$"
+    prompt_x = "^" Z E "1m" box "\342\200\272" Z box " " Z E "2m" box T "*" Z box " +" Z "$"
+    status = "^  " Z F T "+" Z "(" F " " dot " " Z F T "+" Z ")+$"
+    key = Z E "1m" F
+    grey = Z F
+    goal = "(" Z F "Goal [a-z ]+([(][^)\033\001\002]*[)])?" grey " " dot " )?"
+    warn = "(" Z ")? +(" grey ")?" goal "\342\232\240 +" Z F "[0-9]+ warnings?" grey " " dot " " key "f2" grey " to view"
+    keys = "^  " key "\342\206\220" grey " for agents " dot " " key "[?]" grey " for shortcuts(" warn ")?" Z "$"
+    # the Claude footer, as plain text: the mode row, then the fields it may add
+    # after " · " (what runs: "1 shell", "1 monitor"; the PR; esc to interrupt)
     mode = "(auto mode|don\047t ask|accept edits|bypass permissions) on"
-    field = "(esc to interrupt|\342\206\223 to manage|PR" E "0m " E "0m" E "4m" rgb "#[0-9]+(" G ")?|" E "0m" E "38;2;0;204;204m[0-9]+ shells?" G ")"
-    cfoot = "^  " E "0m" rgb "\342\217\265\342\217\265 " mode G "( [(]shift[+]tab to cycle[)])?( " dot " " field ")*" E "0m$"
+    count = "[0-9]+ [a-z][a-z ]*"
+    field = "(esc to interrupt|\342\206\223 to manage|PR #[0-9]+|" count "(, " count ")*)"
+    cfoot = "^  \342\217\265\342\217\265 " mode "( [(]shift[+]tab to cycle[)])?( " dot " " field ")*$"
   }
-  { sub(/\r$/, ""); l[NR] = $0 }
+  # Claude moves the style breaks in its footer between versions, so that row is
+  # compared without its colour, dim and underline. Reverse video, bold and a
+  # background stay in, and match nothing.
+  function plain(s) { gsub(E "[024]m", "", s); gsub(F, "", s); return s }
+  { sub(/\r$/, ""); gsub(/[\001\002]/, "?"); gsub(fg, F); gsub(bg, B); l[NR] = $0 }
   END {
     if (agent == "claude") {
       for (n = NR; n >= 1 && l[n] ~ /^ *$/; n--) ;
-      while (n >= 1 && l[n] ~ cfoot) n--
+      while (n >= 1 && plain(l[n]) ~ cfoot) n--
       if (n < 3) exit 3
       exit !(l[n] ~ rule_bot && l[n - 1] ~ prompt_c && l[n - 2] ~ rule_top)
     }
