@@ -74,7 +74,8 @@ esac
 # that draws its box another way - is 75, and the board tries again later.
 # The box must be the last thing on screen, so an older box higher up does not count.
 #   Claude  a rule (its colour follows the permission mode, and the session
-#           name may sit in it, plain or on a label colour), the row "❯" and a
+#           name may sit in it, plain or on a label colour, and an effort label
+#           such as "● high · /effort" before that), the row "❯" and a
 #           no-break space alone or with a dim suggestion, a rule; below it only
 #           the ⏵⏵ mode row, with the fields Claude adds to it.
 #   Codex   a blank row on the box colour, the › row with the dim placeholder,
@@ -100,7 +101,9 @@ printf '%s\n' "$screen" | LC_ALL=C awk -v agent="$agent" '
     fg = E "(38;2;[0-9]+;[0-9]+;[0-9]+|38;5;[0-9]+|3[0-7]|9[0-7])m"
     bg = E "(48;2;[0-9]+;[0-9]+;[0-9]+|48;5;[0-9]+|4[0-7]|10[0-7])m"
     rule = "^" Z F
-    rule_top = rule "(" R ")+(( " T "* " R ")?|" Z F B " " T "* " Z F R ")" Z "$"
+    # the effort label sits before the session name; its glyph changes with the level
+    effort = Z F " [^\033\001\002 ]+ [a-z]+ " dot " /effort "
+    rule_top = rule "(" R ")+(( " T "* " R ")?|(" effort ")?" Z F B " " T "* " Z F R "|" effort Z F "( " T "* )?(" R ")+)" Z "$"
     rule_bot = rule "(" R ")+" Z "$"
     prompt_c = "^\342\235\257\302\240(" Z "(" E "2m" T "*" Z ")?)?$"
     box = F "?" B

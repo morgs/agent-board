@@ -330,6 +330,24 @@ red=$(printf '\033[38;2;220;38;38m')
   printf '❯\302\240\r\n'
   printf '\033[0m%s%s\033[0m\r\n' "$red" "$DASHES"; } > "$AGENT_BOARD_DIR/screen"
 check 'the empty Claude box in red rules, with a label: poked' "$(poke)" "$POKED"
+# the rule may also carry the effort level, with or without a session name after it
+grey=$(printf '\033[0m\033[38;2;168;168;168m')
+for level in '● high' '◐ medium'; do
+  for name in "$(printf '\033[0m\033[38;2;0;0;0m\033[48;2;220;38;38m JARVIS \033[0m%s─' "$red")" \
+              "$(printf '\033[0m%s GRC ─' "$red")" "$(printf '\033[0m%s─' "$red")"; do
+    effort_screen() {
+      { printf '\033[0m%s%s%s %s · /effort %s\033[0m\r\n' "$red" "$DASHES" "$grey" "$level" "$name"
+        printf '%s\r\n' "$@"
+        printf '\033[0m%s%s\033[0m\r\n' "$red" "$DASHES"; } > "$AGENT_BOARD_DIR/screen"
+    }
+    effort_screen "$(printf '❯\302\240')"
+    check "the empty Claude box below an effort label ($level): poked" "$(poke)" "$POKED"
+    effort_screen "$(printf '❯\302\240\033[0mhalf a thought')"
+    check "a draft below an effort label ($level): exit 75" "$(poke)" "75/"
+    effort_screen "$(printf '❯\302\240')" '  and the second line'
+    check "a two-row draft below an effort label ($level): exit 75" "$(poke)" "75/"
+  done
+done
 # the box must be the last thing on screen: an older empty box does not count
 screen "$(printf '❯\302\240\r')"
 printf '%s\n' "$(printf '❯\302\240\033[0mhalf a thought\r')" >> "$AGENT_BOARD_DIR/screen"
