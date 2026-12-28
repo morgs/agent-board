@@ -217,6 +217,9 @@ AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
 check 'an entry a live tick holds is left to it' "$(cat "$AGENT_BOARD_DIR/poked")$(ls "$AGENT_BOARD_DIR/pokes")" "$IDLE.try.$$"
 mv "$AGENT_BOARD_DIR/pokes/$IDLE.try.$$" "$AGENT_BOARD_DIR/pokes/$IDLE.try.$DEADTICK"
 date +%s > "$AGENT_BOARD_DIR/pokes/$DEADTICK.try.$DEADTICK"
+# an older one beside it, first and last in order, does not displace it
+echo 1 > "$AGENT_BOARD_DIR/pokes/$IDLE.try.0$DEADTICK"
+echo 1 > "$AGENT_BOARD_DIR/pokes/$IDLE.try.9$DEADTICK"
 AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
 has   'an entry a dead tick held is poked' "$(cat "$AGENT_BOARD_DIR/poked")" "$IDLE dozing"
 check 'and leaves the queue, with that of a session that ended' "$(ls "$AGENT_BOARD_DIR/pokes" 2>/dev/null)" ""
