@@ -1,0 +1,32 @@
+#!/bin/sh
+# agent-board wake command: <pid> <name> <socket>. Wakes an idle local Claude session with
+# Claude Code's own SendMessage tool, from a short headless session on a small model. It
+# needs no terminal, so it works when the poke refuses the target's screen or finds a
+# draft in its input box. It costs a model call: `agentboard _page` runs it only after
+# pokes have failed for a while. Set it in machines.local:
+#   [local]  wake = ~/agent-board/bin/ab-wake-claude
+# Exit 0 only when the tool itself reported the message as sent.
+pid=$1
+j="${AGENT_BOARD_CC_SESSIONS:-$HOME/.claude/sessions}/$pid.json"
+to=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("name") or "")' "$j" 2>/dev/null)
+# The name goes into a prompt, so only a plain one is used.
+case "$to" in ''|*[!A-Za-z0-9._\ -]*) echo "its session has no plain name to send to" >&2; exit 1 ;; esac
+# No settings: no hooks, so this helper does not join the board or read its mail.
+cd / || exit 1
+out=$(timeout 60 claude -p --model haiku --setting-sources "" --strict-mcp-config \
+  --no-session-persistence --allowedTools SendMessage --output-format stream-json --verbose \
+  "Call the SendMessage tool once, with to \"$to\" and message \"you have mail, run agentboard inbox\". Then answer: done." \
+  </dev/null 2>/dev/null)
+printf '%s\n' "$out" | python3 -c '
+import json, sys
+sent, ids = False, set()
+for line in sys.stdin:
+    try: m = json.loads(line)
+    except ValueError: continue
+    c = (m.get("message") or {}).get("content") if isinstance(m, dict) else None
+    for b in c if isinstance(c, list) else []:
+        if b.get("type") == "tool_use" and b.get("name") == "SendMessage": ids.add(b.get("id"))
+        if b.get("type") == "tool_result" and b.get("tool_use_id") in ids:
+            t = json.dumps(b.get("content"))
+            if not b.get("is_error") and "in that session" in t: sent = True
+sys.exit(0 if sent else 1)' || { echo "the session message was not sent" >&2; exit 1; }

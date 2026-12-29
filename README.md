@@ -1037,23 +1037,32 @@ file into a test screen. `sweep` drops these files after 7 days.
 ### Paging the human when the coordinator does not answer
 
 `check` and `tell` warn the agents that the coordinator is offline. `agentboard _page`
-tells the human. A timer runs it, so it needs no agent to be awake. Each run first
-retries the queued pokes. It then sends one page when both are true:
+gets it going again, and tells the human only when that fails. A timer runs it, so it
+needs no agent to be awake. It looks at mail sent directly to the coordinator, while the
+coordinator is not busy. "Waited" is the time since the oldest such message, or since the
+coordinator's last turn if that is later.
 
-- mail sent directly to the coordinator has waited `page_after` seconds (900);
-- the coordinator is not busy, and has taken no turn in that time.
+| Waited | Step |
+|---|---|
+| any time | retries a poke that was refused |
+| `recover_after` (600 s) | a poke landed but no turn followed: pokes again, at most every 15 minutes. This gets it going after a usage limit resets |
+| `recover_after` | the poke is refused (an unknown screen, a draft): runs `wake`, at most every 15 minutes. `ab-wake-claude` sends a session message with Claude Code's own `SendMessage`, which needs no screen. One small model call each time |
+| `unblock_after` (off when not set) | a dialog has been open this long since a run first saw it: one Esc, which refuses the dialog and never approves it, then the poke |
+| `page_after` (3600 s) | one page to the human, for each wait |
 
-The reason does not matter: a refused poke, an open dialog, or no usage left. The page
-holds the count, the time and the reason of the last poke, and no message text, since
-the page service can be public. There is one page for each wait. A page that the service
-refuses is sent again on the next run. It does not page for a coordinator that is not on
-the board, or one that hangs in the middle of a turn.
+There is no page while the coordinator's last answer is a usage limit, for up to 6 hours:
+it comes back by itself. The page holds the count, the time and what was tried, and no
+message text, since the page service can be public. A page that the service refuses is
+sent again on the next run. `pokelog/recover.log` lists the steps taken. None of this
+covers a coordinator that is not on the board, or one that hangs in the middle of a turn.
 
     # machines.local on the coordinator's machine
     [local]
-    page       = ~/path/to/page.sh
-    page_after = 900
-    page_hold  = 22-06      # optional: no page in these hours
+    wake          = ~/agent-board/bin/ab-wake-claude
+    unblock_after = 1800         # optional: Esc on a dialog open this long
+    page          = ~/path/to/page.sh
+    page_after    = 3600
+    page_hold     = 22-06        # optional: no page in these hours
 
     ln -s ~/agent-board/systemd/agentboard-page.{service,timer} ~/.config/systemd/user/
     # the times in the page and in page_hold are in the time zone of the service
@@ -1609,7 +1618,10 @@ exactly the failure this board exists to prevent.
 | `AGENT_BOARD_WAIT_POLL` | `3` | how often `tell --wait` looks for the reply |
 | `AGENT_BOARD_POKE_CMD` | unset | run as `<cmd> <pid> <name> <socket>` to wake an idle target |
 | `AGENT_BOARD_PAGE_CMD` | `[local] page` | run as `<cmd> --title T --priority high -m TEXT` when mail to the coordinator stays unanswered |
-| `AGENT_BOARD_PAGE_AFTER` | `[local] page_after`, else `900` | seconds that mail waits, with no turn by the coordinator, before the page |
+| `AGENT_BOARD_RECOVER_AFTER` | `[local] recover_after`, else `600` | seconds that mail to the coordinator waits before the recovery steps |
+| `AGENT_BOARD_WAKE_CMD` | `[local] wake`, else none | run as `<cmd> <pid> <name> <socket>` when pokes to the coordinator are refused |
+| `AGENT_BOARD_UNBLOCK_AFTER` | `[local] unblock_after`, else off | seconds before an open dialog of the coordinator gets Esc |
+| `AGENT_BOARD_PAGE_AFTER` | `[local] page_after`, else `3600` | seconds that mail waits, with no turn by the coordinator, before the page |
 | `AGENT_BOARD_PAGE_HOLD` | `[local] page_hold`, else none | hours with no page, such as `22-06`; the page goes when they end |
 | `AGENT_BOARD_CC_SESSIONS` | `~/.claude/sessions` | where Claude's own session metadata is read from |
 | `AGENT_BOARD_OVERRIDE` | unset | set on a command to bypass the git/repo gate |

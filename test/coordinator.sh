@@ -80,7 +80,7 @@ echo 'the page to the human'
 PAGED="$AGENT_BOARD_DIR/paged-log"; : > "$PAGED"
 PG="$AGENT_BOARD_DIR/page.sh"
 printf '#!/bin/sh\nprintf "%%s|" "$@" >> "%s"\necho >> "%s"\n[ ! -e "%s.fail" ] || { echo "{\\"error\\":\\"limit\\"}"; }\n' "$PAGED" "$PAGED" "$PAGED" > "$PG"; chmod +x "$PG"
-export AGENT_BOARD_PAGE_CMD=$PG
+export AGENT_BOARD_PAGE_CMD=$PG AGENT_BOARD_PAGE_AFTER=900
 pages() { grep -c . "$PAGED"; }
 beat() { sed -i.bak "s/^epoch: .*/epoch: $(( $(now) - $1 ))/" "$FF"; rm -f "$FF.bak"; }
 cc() { printf '{"name":"cos","status":"%s"}\n' "$1" > "$AGENT_BOARD_CC_SESSIONS/$F.json"; }
@@ -111,6 +111,58 @@ ls "$M" >> "$AGENT_BOARD_DIR/read/$F"; beat 5000
 rm -f "$M"/*.md; msg all $(( $(now) - 1000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' 'to: *'
 beat 5000; "$AB" _page; is 'a broadcast is not mail to it' "$(pages)" 2
 rm -f "$M"/*.md; cc idle; beat 0
+
+echo
+echo 'recovery comes before the page'
+PL="$AGENT_BOARD_DIR/pokelog"; rm -rf "$PL" "$AGENT_BOARD_DIR/pokes"; : > "$PAGED"
+export AGENT_BOARD_CC_PROJECTS="$AGENT_BOARD_DIR/projects" AGENT_BOARD_PAGE_AFTER=3600
+did() { cat "$AGENT_BOARD_DIR/did" 2>/dev/null | tr '\n' ' '; rm -f "$AGENT_BOARD_DIR/did"; }
+ago() { echo $(( $(now) - $2 )) > "$PL/$1"; }
+cat > "$AGENT_BOARD_DIR/rpoke" <<EOF
+#!/bin/sh
+[ "\${AGENT_BOARD_POKE_UNBLOCK:-0}" = 1 ] && { echo esc >> "$AGENT_BOARD_DIR/did"; exit 0; }
+echo poke >> "$AGENT_BOARD_DIR/did"
+[ ! -s "$AGENT_BOARD_DIR/refuse" ] || { cat "$AGENT_BOARD_DIR/refuse" >&2; exit 75; }
+EOF
+printf '#!/bin/sh\necho wake >> "%s"\n' "$AGENT_BOARD_DIR/did" > "$AGENT_BOARD_DIR/rwake"
+chmod +x "$AGENT_BOARD_DIR/rpoke" "$AGENT_BOARD_DIR/rwake"
+export AGENT_BOARD_POKE_CMD="$AGENT_BOARD_DIR/rpoke" AGENT_BOARD_WAKE_CMD="$AGENT_BOARD_DIR/rwake"
+page() { "$AB" _page >/dev/null; }
+beat 5000
+sed -i.bak 's/^inbox_epoch: .*/inbox_epoch: 0/' "$FF"; rm -f "$FF.bak"   # its mail is older than its claim
+msg r1 $(( $(now) - 300 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
+page; is '5 minutes: no recovery step yet' "$(did)" ''
+rm -f "$M"/*.md; msg r2 $(( $(now) - 1200 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
+page; is '20 minutes, not in the queue: poked again' "$(did)" 'poke '
+page; is 'not again on the next run' "$(did)" ''
+ago "$F.poked" 1000
+page; is 'but again after 15 minutes (a usage limit that has reset)' "$(did)" 'poke '
+echo 'its screen is not known' > "$AGENT_BOARD_DIR/refuse"; ago "$F.poked" 1000
+page; is 'the poke is refused: a session message goes' "$(did)" 'poke wake '
+page; is 'the next run pokes, and sends no second message' "$(did)" 'poke '
+ago recover.wake 1000
+page; is 'a second message after 15 minutes' "$(did)" 'poke wake '
+cc busy; page; is 'busy: no step' "$(did)" ''; cc waiting
+echo 'a dialog is open in its pane' > "$AGENT_BOARD_DIR/refuse"; mkdir -p "$AGENT_BOARD_DIR/pokes"; now > "$AGENT_BOARD_DIR/pokes/$F"; ago recover.wake 1000
+page; is 'a dialog, no unblock_after: no Esc and no message' "$(did)" 'poke '
+export AGENT_BOARD_UNBLOCK_AFTER=1800
+page; page; is 'a dialog younger than unblock_after stays open' "$(did)" 'poke poke '
+ago recover.dialog 1900
+page; is 'an older one gets Esc' "$(did)" 'poke esc '
+now > "$AGENT_BOARD_DIR/pokes/$F"
+page; is 'once' "$(did)" 'poke '
+is 'and none of this paged' "$(pages)" 0
+rm -f "$M"/*.md; msg r3 $(( $(now) - 4000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
+printf '{"name":"cos","status":"idle","sessionId":"s-1"}\n' > "$AGENT_BOARD_CC_SESSIONS/$F.json"
+mkdir -p "$AGENT_BOARD_CC_PROJECTS/p"
+echo '{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit"}' > "$AGENT_BOARD_CC_PROJECTS/p/s-1.jsonl"
+page; is 'over an hour, at its usage limit: no page' "$(pages)" 0
+echo '{"type":"assistant","message":{}}' >> "$AGENT_BOARD_CC_PROJECTS/p/s-1.jsonl"
+page; is 'over an hour, no limit, nothing helped: the page' "$(pages)" 1
+has 'it says what was tried' "$(cat "$PAGED")" 'Esc did not clear the dialog'
+rm -f "$M"/*.md; page; is 'no mail: the marks go' "$(ls "$PL" | grep -c '^recover\.[wd]')" 0
+unset AGENT_BOARD_POKE_CMD AGENT_BOARD_WAKE_CMD AGENT_BOARD_UNBLOCK_AFTER AGENT_BOARD_PAGE_AFTER
+rm -rf "$AGENT_BOARD_DIR/pokes"; cc idle; beat 0
 
 echo
 echo 'tell --wait'
