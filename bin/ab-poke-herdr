@@ -54,7 +54,10 @@ done
 # screen shows its input box: a poke presses Enter on whatever is in that box. When
 # herdr cannot be read now, exit 75 (EX_TEMPFAIL) and the board tries again on a
 # later tick, until the target is idle or has read its mail.
-info=$("$herdr" agent get "$pane" 2>/dev/null) || exit 75
+# Each refusal says why in one line on stderr; the board shows it to the sender and
+# keeps it in pokelog/.
+no() { printf '%s\n' "$2" >&2; exit "$1"; }
+info=$("$herdr" agent get "$pane" 2>/dev/null) || no 75 "herdr does not answer for its pane $pane"
 status=$(printf '%s' "$info" | sed -n 's/.*"agent_status":"\([a-z_]*\)".*/\1/p')
 agent=$(printf '%s' "$info" | grep -o '"agent":"[a-z]*"' | head -n 1 | sed 's/.*:"\(.*\)"/\1/')
 
@@ -62,7 +65,9 @@ agent=$(printf '%s' "$info" | grep -o '"agent":"[a-z]*"' | head -n 1 | sed 's/.*
 # turn; a blocked one has a dialog open. Only idle or done takes a prompt.
 case "$status" in
   idle|done) ;;
-  *) exit 75 ;;
+  blocked) no 75 "a dialog is open in its pane" ;;
+  working) no 75 "it is working" ;;
+  *) no 75 "herdr does not know its state" ;;
 esac
 
 # A poke presses Enter on whatever is in the input box, so it goes only to a pane
@@ -86,9 +91,11 @@ esac
 # close that gap, with a prompt that it types only into an empty box.
 case "$agent" in
   claude|codex) ;;
-  *) exit 1 ;;
+  # herdr can lose track of what runs in a pane, and find it again
+  '') no 75 "herdr does not recognise the agent in its pane" ;;
+  *) no 1 "the poke does not know the input box of $agent" ;;
 esac
-screen=$("$herdr" agent read "$pane" --source visible --format ansi 2>/dev/null) || exit 75
+screen=$("$herdr" agent read "$pane" --source visible --format ansi 2>/dev/null) || no 75 "herdr could not read its screen"
 printf '%s\n' "$screen" | LC_ALL=C awk -v agent="$agent" '
   BEGIN {
     E = "\033[[]"                               # the start of a style: ESC [
@@ -133,11 +140,20 @@ printf '%s\n' "$screen" | LC_ALL=C awk -v agent="$agent" '
       for (n = NR; n >= 1 && l[n] ~ /^ *$/; n--) ;
       while (n >= 1 && plain(l[n]) ~ cfoot) n--
       if (n < 3) exit 3
-      exit !(l[n] ~ rule_bot && l[n - 1] ~ prompt_c && l[n - 2] ~ rule && plain(l[n - 2]) ~ top)
+      if (l[n] !~ rule_bot || l[n - 2] !~ rule || plain(l[n - 2]) !~ top) exit 3
+      exit l[n - 1] ~ prompt_c ? 0 : l[n - 1] ~ /^\342\235\257\302\240/ ? 4 : 3
     }
     for (n = NR; n >= 1 && l[n] == ""; n--) ;
     if (n < 5) exit 3
     exit !(l[n] ~ keys && l[n - 1] ~ status && l[n - 2] ~ pad && l[n - 3] ~ prompt_x && l[n - 4] ~ pad)
-  }' || exit 75
+  }'
+rc=$?
+if [ "$rc" != 0 ]; then
+  # The bottom of the refused screen goes where the caller asks for it. A new version
+  # of an agent that draws its box another way shows here, and nowhere else.
+  [ -z "${AGENT_BOARD_POKE_SCREEN:-}" ] || printf '%s\n' "$screen" | tail -n 12 > "$AGENT_BOARD_POKE_SCREEN"
+  [ "$rc" = 4 ] && no 75 "there is text in its input box"
+  no 75 "its screen does not end in an empty input box that the poke knows"
+fi
 
 exec "$herdr" agent prompt "$pane" "you have mail, run agentboard inbox" >/dev/null

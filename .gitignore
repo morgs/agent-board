@@ -8,6 +8,7 @@ paths/
 locks/
 wins/
 pokes/
+pokelog/
 # The persons of sessions that went, kept for the grace period.
 retired/
 # Which session was on which branch, for `agentboard who`.

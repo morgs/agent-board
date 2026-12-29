@@ -3375,7 +3375,8 @@ cmd__poke() {   # wake an idle local target of a message a peer sent — quiet, 
   st=$(cc_meta "$pid" status) || st=""
   # No status is a session that is not Claude (Codex): the poke command reads its
   # state from the terminal and declines while it works.
-  case "$st" in idle|'') ;; *) return 0 ;; esac
+  # "shell" and "waiting" are not a turn, so no Stop comes to deliver the mail.
+  [ "$st" != busy ] || return 0
   [ -n "$(poke_cmd)" ] || return 0
   name=$(name_of "$SESS/$pid.md")
   poke_target "$pid" "$name" >/dev/null 2>&1
@@ -3393,13 +3394,34 @@ poke_cmd() {
 # A poke can fail for a reason that passes: the human has half a message typed in the
 # target's input box (the poke would press Enter on it), or the target has a dialog
 # open. Such a poke waits in $POKES, one file per target, and the next tick tries it
-# again: a relay pass, a peer import, or any local agent's Stop. It is dropped once
-# the target has read its mail, has gone busy (its Stop delivers the mail), has
-# ended, or has waited POKE_TTL seconds.
+# again: a relay pass, a peer import, any local agent's Stop, or the `_page` timer. It
+# is dropped once the target has read its mail, has gone busy (its Stop delivers the
+# mail), or has ended. It has no time limit of its own: sweep drops old mail, and a
+# target with no unread mail leaves the queue.
 POKES="$BOARD/pokes"
-POKE_TTL=${AGENT_BOARD_POKE_TTL:-14400}
+POKELOG="$BOARD/pokelog"
+POKE_LOG_DAYS=7
 
-poke_later() {   # poke_later <pid> — keeps the first time, so the TTL runs from it
+# poke_run <pid> <name> <socket> -> the exit code of the poke command; POKE_WHY holds
+# the reason it gave. pokelog/<pid> gets a line when the outcome changes, and
+# pokelog/<pid>.screen the bottom of the screen it refused.
+poke_run() {
+  local pid=$1 rc=0 log="$POKELOG/$1" shot="$POKELOG/$1.screen.$$" last=""
+  mkdir -p "$POKELOG" 2>/dev/null && chmod 700 "$POKELOG" 2>/dev/null
+  POKE_WHY=$(AGENT_BOARD_POKE_SCREEN="$shot" "$(poke_cmd)" "$@" 2>&1 >/dev/null) || rc=$?
+  POKE_WHY=$(printf '%s' "$POKE_WHY" | tail -n 1 | tr -d '\000-\037' | cut -c1-200)
+  [ "$rc" = 0 ] && POKE_WHY="poked"
+  [ -n "$POKE_WHY" ] || POKE_WHY="the poke command gave no reason, exit $rc"
+  [ -f "$log" ] && last=$(tail -n 1 "$log" | cut -f3-)
+  if [ "$last" != "$POKE_WHY" ]; then
+    printf '%s\t%s\t%s\n' "$(now_h)" "$rc" "$POKE_WHY" >> "$log" 2>/dev/null
+    [ -f "$shot" ] && mv "$shot" "$POKELOG/$pid.screen"
+  fi
+  rm -f "$shot"
+  return "$rc"
+}
+
+poke_later() {   # poke_later <pid> — keeps the time of the first refusal
   mkdir -p "$POKES"
   [ -e "$POKES/$1" ] || now_e > "$POKES/$1"
 }
@@ -3418,7 +3440,7 @@ cmd__repoke() {
     pid=${f##*/}; pid=${pid%%.*}; try=${f##*.}
     case "$pid$try" in *[!0-9]*) continue ;; esac
     kill -0 "$try" 2>/dev/null && continue
-    # Of several for one session, the newest counts: the TTL runs from it.
+    # Of several for one session, the newest counts.
     since=0; now=0
     read -r since < "$f" 2>/dev/null; read -r now 2>/dev/null < "$POKES/$pid"
     if [ -f "$SESS/$pid.md" ] && [ "${since:-0}" -gt "${now:-0}" ] 2>/dev/null; then
@@ -3428,7 +3450,7 @@ cmd__repoke() {
     fi
   done
   [ ${#gone[@]} = 0 ] || rm -f "${gone[@]}"
-  pcmd=$(poke_cmd); now=$(now_e)
+  pcmd=$(poke_cmd)
   for f in "$POKES"/*; do
     [ -e "$f" ] || continue
     pid=$(basename "$f")
@@ -3436,18 +3458,17 @@ cmd__repoke() {
     # Several ticks can run at once. A rename is atomic, so one of them takes it.
     try="$f.try.$$"
     mv "$f" "$try" 2>/dev/null || continue
-    since=$(cat "$try" 2>/dev/null); since=${since:-0}
     st=$(cc_meta "$pid" status) || st=""
     # A busy Claude session collects at its Stop. One with no status (Codex) stays
     # queued: the poke command declines while it works, and its Stop drops the
     # entry here by marking the mail read.
-    if [ -z "$pcmd" ] || [ ! -f "$SESS/$pid.md" ] || { [ -n "$st" ] && [ "$st" != idle ]; } \
-       || [ $((now - since)) -ge "$POKE_TTL" ] || ! has_unread "$pid"; then
+    if [ -z "$pcmd" ] || [ ! -f "$SESS/$pid.md" ] || [ "$st" = busy ] \
+       || ! has_unread "$pid"; then
       rm -f "$try"; continue
     fi
     name=$(name_of "$SESS/$pid.md")
     sock=$(cc_meta "$pid" messagingSocketPath) || sock=""
-    rc=0; "$pcmd" "$pid" "$name" "$sock" >/dev/null 2>&1 || rc=$?
+    rc=0; poke_run "$pid" "$name" "$sock" || rc=$?
     # A non-Claude target is retried only on 75; any other failure is no pane.
     if [ "$rc" = 0 ] || { [ -z "$st" ] && [ "$rc" != 75 ]; }; then
       rm -f "$try"
@@ -3663,24 +3684,24 @@ poke_target() {   # poke_target <pid> <name>
       printf '%s is not a Claude session — it collects with `agentboard inbox`.\n' "${name:-pid $pid}"
       return 0
     fi
-    local rc=0; "$pcmd" "$pid" "$name" "$sock" >/dev/null 2>&1 || rc=$?
+    local rc=0; poke_run "$pid" "$name" "$sock" || rc=$?
     case "$rc" in
       0) printf '%s is not a Claude session — poked it via %s.\n' "${name:-pid $pid}" "$(basename "$pcmd")"
          cmd_note "poked ${name:-pid $pid} (not Claude) after messaging it" ;;
       75) poke_later "$pid"
-         printf '%s could not be poked now (working, text in its input box, or a dialog open) — the board pokes it again on a later tick.\n' "${name:-pid $pid}" ;;
+         printf '%s could not be poked now (%s) — the board pokes it again on a later tick.\n' "${name:-pid $pid}" "$POKE_WHY" ;;
       # No pane to poke (not in herdr): a retry would find none either.
-      *) printf '%s is not a Claude session and could not be poked — it collects with `agentboard inbox`.\n' "${name:-pid $pid}" ;;
+      *) printf '%s is not a Claude session and could not be poked — it collects with `agentboard inbox` (%s).\n' "${name:-pid $pid}" "$POKE_WHY" ;;
     esac
     return 0
   fi
   if [ -n "$pcmd" ]; then
-    if "$pcmd" "$pid" "$name" "$sock" >/dev/null 2>&1; then
+    if poke_run "$pid" "$name" "$sock"; then
       printf '%s was idle — poked it via %s.\n' "$name" "$(basename "$pcmd")"
       cmd_note "poked $name (idle) after messaging it"
     else
       poke_later "$pid"
-      printf '%s is idle but could not be poked now (text in its input box, or a dialog open) — the board pokes it again on a later tick.\n' "$name"
+      printf '%s could not be poked now (%s) — the board pokes it again on a later tick.\n' "$name" "$POKE_WHY"
     fi
     return 0
   fi
@@ -3957,6 +3978,65 @@ if pending and now - min(pending) > wait and beat < min(pending):
     sys.exit(0)
 sys.exit(1)
 PY
+}
+# The warnings above reach the agent that sends. This one reaches the human: a timer
+# runs `agentboard _page` every few minutes, so it needs no agent to be awake. It
+# retries the queued pokes, then pages when mail to the coordinator has waited
+# PAGE_AFTER seconds and the coordinator has taken no turn in that time, whatever the
+# reason (a refused poke, an open dialog, no usage left). Never while it is busy: its
+# Stop delivers the mail. One page for each wait; the next one needs the mail to have
+# been dealt with in between. The page may cross a public service, so it carries a
+# count, a time and the poke's reason, and no message text.
+#   machines.local [local]:  page = <command>   run as <command> --title T --priority high -m TEXT
+#                            page_after = <seconds>    page_hold = 22-06 (hours with no page)
+cmd__page() {
+  local dry=0 c row where pid name st beat cmd after hold out n since why h mark="$POKELOG/paged"
+  [ "${1:-}" = --dry-run ] && dry=1
+  in_sandbox && return 0
+  [ "$dry" = 1 ] || cmd__repoke
+  c=$(coordinator); [ -n "$c" ] || return 0
+  row=$(coordinator_find "$c")
+  IFS=$'\t' read -r where pid name st beat <<< "$row"
+  # On a peer, that machine's own timer pages.
+  [ "$where" = local ] || return 0
+  case "$beat" in ''|*[!0-9]*) return 0 ;; esac
+  # Waiting mail: unread, or it came after the last turn (read, then no turn followed).
+  local f ep floor
+  floor=$(get_field "$SESS/$pid.md" inbox_epoch); floor=${floor:-0}
+  n=0; since=0
+  for f in "$MSGS"/*.md; do
+    [ -e "$f" ] && [ "$(get_field "$f" to)" = "$pid" ] || continue
+    ep=$(get_field "$f" epoch); case "$ep" in ''|*[!0-9]*) continue ;; esac
+    [ "$ep" -gt "$beat" ] || msg_unread "$f" "$pid" "$floor" "$READ/$pid" || continue
+    n=$((n + 1)); { [ "$since" = 0 ] || [ "$ep" -lt "$since" ]; } && since=$ep
+  done
+  if [ "$n" = 0 ]; then [ "$dry" = 1 ] || rm -f "$mark"; return 0; fi
+  after=${AGENT_BOARD_PAGE_AFTER:-$(peer_conf local page_after)}
+  case "$after" in ''|*[!0-9]*) after=900 ;; esac
+  [ "$st" != busy ] && [ $(( $(now_e) - since )) -ge "$after" ] \
+    && [ $(( $(now_e) - beat )) -ge "$after" ] || return 0
+  [ "$(cat "$mark" 2>/dev/null)" != "$pid" ] || return 0
+  hold=${AGENT_BOARD_PAGE_HOLD:-$(peer_conf local page_hold)}
+  if [[ "$hold" =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]]; then
+    local a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})); h=$((10#$(date +%H)))
+    if [ "$a" -le "$b" ]; then [ "$h" -ge "$a" ] && [ "$h" -lt "$b" ] && return 0
+    else { [ "$h" -ge "$a" ] || [ "$h" -lt "$b" ]; } && return 0; fi
+  fi
+  why=""; [ -f "$POKELOG/$pid" ] && why=$(tail -n 1 "$POKELOG/$pid" | cut -f3-)
+  [ "$why" = poked ] && why="poked, but it took no turn"
+  out="$n message(s) to $c unanswered since $(python3 -c 'import sys,time; print(time.strftime("%H:%M %Z", time.localtime(int(sys.argv[1]))))' "$since")."
+  [ -z "$why" ] || out="$out Last poke: $why."
+  if [ "$dry" = 1 ]; then printf 'would page: %s\n' "$out"; return 0; fi
+  cmd=${AGENT_BOARD_PAGE_CMD:-$(peer_conf local page)}
+  [ -n "$cmd" ] || { printf 'no page command set ([local] page in machines.local)\n' >&2; return 1; }
+  # The command's output can name the topic, so it is not shown. ntfy answers a
+  # refused page with an "error" field, and curl calls that a success.
+  local reply rc=0
+  reply=$("${cmd/#\~/$HOME}" --title "$c does not answer" --priority high -m "$out" 2>&1 </dev/null) || rc=$?
+  case "$reply" in *'"error"'*) rc=1 ;; esac
+  if [ "$rc" != 0 ]; then printf 'the page FAILED, exit %s; the next run tries again\n' "$rc" >&2; return 1; fi
+  mkdir -p "$POKELOG" && printf '%s\n' "$pid" > "$mark"
+  printf 'paged: %s\n' "$out"
 }
 coordinator_warn() {   # coordinator_warn [person]: the line, when it is down
   local c why
@@ -5017,6 +5097,8 @@ cmd_sweep() {
     local ep2; ep2=$(get_field "$f" epoch)
     [ $(( nowe - ${ep2:-0} )) -gt "$MSG_KEEP_SECS" ] && { rm -f "$f"; SW_M=$((SW_M+1)); }
   done
+  # The poke log outlives its session: a refusal in the night is read in the morning.
+  [ -d "$POKELOG" ] && find "$POKELOG" -type f -mtime +"$POKE_LOG_DAYS" -exec rm -f {} + 2>/dev/null
   # Read files: drop ids whose message is gone, and drop the file with its session.
   for f in "$READ"/*; do
     [ -e "$f" ] || continue
@@ -6407,6 +6489,7 @@ case "$sub" in
   _poke)      cmd__poke "$@" ;;
   _notify)    cmd__notify "$@" ;;
   _repoke)    cmd__repoke ;;
+  _page)      cmd__page "$@" ;;
   tell)       cmd_tell "$@" ;;
   inbox)      cmd_inbox "$@" || printf 'no new messages\n' ;;
   msgs)       cmd_msgs "$@" ;;

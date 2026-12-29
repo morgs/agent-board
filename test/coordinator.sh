@@ -76,6 +76,43 @@ out=$(cd /tmp && "$AB" check)
 hasnt 'an answer clears it ("shell" is not down)' "$out" "$LINE"
 
 echo
+echo 'the page to the human'
+PAGED="$AGENT_BOARD_DIR/paged-log"; : > "$PAGED"
+PG="$AGENT_BOARD_DIR/page.sh"
+printf '#!/bin/sh\nprintf "%%s|" "$@" >> "%s"\necho >> "%s"\n[ ! -e "%s.fail" ] || { echo "{\\"error\\":\\"limit\\"}"; }\n' "$PAGED" "$PAGED" "$PAGED" > "$PG"; chmod +x "$PG"
+export AGENT_BOARD_PAGE_CMD=$PG
+pages() { grep -c . "$PAGED"; }
+beat() { sed -i.bak "s/^epoch: .*/epoch: $(( $(now) - $1 ))/" "$FF"; rm -f "$FF.bak"; }
+cc() { printf '{"name":"cos","status":"%s"}\n' "$1" > "$AGENT_BOARD_CC_SESSIONS/$F.json"; }
+rm -f "$M"/*.md; cc idle; beat 5000
+"$AB" _page; is 'no mail: no page' "$(pages)" 0
+msg p1 $(( $(now) - 600 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
+"$AB" _page; is '10 minutes: not yet' "$(pages)" 0
+msg p2 $(( $(now) - 1000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
+cc busy;  "$AB" _page; is 'busy: its Stop delivers the mail, no page' "$(pages)" 0
+cc idle; beat 100; "$AB" _page; is 'it took a turn just now: no page' "$(pages)" 0
+beat 5000
+AGENT_BOARD_PAGE_HOLD=00-24 "$AB" _page; is 'held hours: no page' "$(pages)" 0
+out=$("$AB" _page --dry-run); has '--dry-run says what it would send' "$out" 'would page: 2 message(s) to FRIDAY unanswered since'
+is 'and sends nothing' "$(pages)" 0
+touch "$PAGED.fail"; "$AB" _page 2>/dev/null; is 'a page the service refuses exits 1' "$?" 1
+rm -f "$PAGED.fail"; : > "$PAGED"
+cc waiting; mkdir -p "$AGENT_BOARD_DIR/pokelog"; printf -- '-\t75\ta dialog is open in its pane\n' > "$AGENT_BOARD_DIR/pokelog/$F"
+"$AB" _page >/dev/null; is 'the next run tries again, and pages' "$(pages)" 1
+has 'with the count and the reason' "$(cat "$PAGED")" '2 message(s) to FRIDAY unanswered since'
+has 'the reason of the last poke' "$(cat "$PAGED")" 'Last poke: a dialog is open in its pane.'
+hasnt 'and no message text' "$(cat "$PAGED")" 'reply text'
+"$AB" _page; is 'one page for one wait' "$(pages)" 1
+ls "$M" >> "$AGENT_BOARD_DIR/read/$F"; beat 0
+"$AB" _page; is 'dealt with: no page' "$(pages)" 1
+msg p3 $(( $(now) - 1000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' "to: $F"
+ls "$M" >> "$AGENT_BOARD_DIR/read/$F"; beat 5000
+"$AB" _page >/dev/null; is 'a new wait, read but no turn since: a new page' "$(pages)" 2
+rm -f "$M"/*.md; msg all $(( $(now) - 1000 )) "from_pid: $ME" 'from_name: me' 'from_agent: claude' 'to: *'
+beat 5000; "$AB" _page; is 'a broadcast is not mail to it' "$(pages)" 2
+rm -f "$M"/*.md; cc idle; beat 0
+
+echo
 echo 'tell --wait'
 ( sleep 2; msg reply1 "$(now)" "from_pid: $F" 'from_name: cos' 'from_agent: claude' "to: $ME" ) &
 out=$("$AB" tell FRIDAY --wait --timeout 20 'queue turn?' 2>&1); rc=$?
