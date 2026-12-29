@@ -3410,7 +3410,7 @@ poke_run() {
   mkdir -p "$POKELOG" 2>/dev/null && chmod 700 "$POKELOG" 2>/dev/null
   POKE_WHY=$(AGENT_BOARD_POKE_SCREEN="$shot" "$(poke_cmd)" "$@" 2>&1 >/dev/null) || rc=$?
   POKE_WHY=$(printf '%s' "$POKE_WHY" | tail -n 1 | tr -d '\000-\037' | cut -c1-200)
-  [ "$rc" = 0 ] && POKE_WHY="poked"
+  [ "$rc" = 0 ] && { POKE_WHY="poked"; now_e > "$log.poked" 2>/dev/null; }
   [ -n "$POKE_WHY" ] || POKE_WHY="the poke command gave no reason, exit $rc"
   [ -f "$log" ] && last=$(tail -n 1 "$log" | cut -f3-)
   if [ "$last" != "$POKE_WHY" ]; then
@@ -3989,6 +3989,74 @@ PY
 # count, a time and the poke's reason, and no message text.
 #   machines.local [local]:  page = <command>   run as <command> --title T --priority high -m TEXT
 #                            page_after = <seconds>    page_hold = 22-06 (hours with no page)
+# --- recovery before the page ---
+# Steps to get the coordinator going again without the human. They run from `_page` once
+# its mail has waited `recover_after` seconds; a step that did not help is tried again
+# after RECOVER_EVERY. Marks are in pokelog/recover.*, and go when no mail waits.
+RECOVER_EVERY=900
+step_due() {   # step_due <mark file> -> 0 when it was not done in the last RECOVER_EVERY
+  local t; t=$(cat "$1" 2>/dev/null); case "$t" in ''|*[!0-9]*) return 0 ;; esac
+  [ $(( $(now_e) - t )) -ge "$RECOVER_EVERY" ]
+}
+recover_log() { printf '%s\t-\t%s\n' "$(now_h)" "$1" >> "$POKELOG/recover.log"; printf 'recovery: %s\n' "$1"; }
+recover() {   # recover <pid> <name> <status>
+  local pid=$1 name=$2 st=$3 sock why wake after t rc
+  [ -n "$(poke_cmd)" ] || return 0
+  sock=$(cc_meta "$pid" messagingSocketPath) || sock=""
+  mkdir -p "$POKELOG"
+  # Out of the queue with mail still waiting: the last poke landed and no turn came of
+  # it (a usage limit does that). Poke again, not sooner than RECOVER_EVERY.
+  if [ ! -e "$POKES/$pid" ]; then
+    step_due "$POKELOG/$pid.poked" || return 0
+    if poke_run "$pid" "$name" "$sock"; then recover_log "poked again"; return 0; fi
+    poke_later "$pid"
+  fi
+  why=$(tail -n 1 "$POKELOG/$pid" 2>/dev/null | cut -f3-)
+  case "$why" in
+    "a dialog is open"*)
+      # A message does not get past a dialog. Esc does, once for each dialog.
+      after=${AGENT_BOARD_UNBLOCK_AFTER:-$(peer_conf local unblock_after)}
+      case "$after" in ''|*[!0-9]*) return 0 ;; esac
+      t=$(cat "$POKELOG/recover.dialog" 2>/dev/null)
+      case "$t" in
+        done) return 0 ;;
+        ''|*[!0-9]*) now_e > "$POKELOG/recover.dialog"; return 0 ;;
+      esac
+      [ $(( $(now_e) - t )) -ge "$after" ] || return 0
+      echo done > "$POKELOG/recover.dialog"
+      rc=0; AGENT_BOARD_POKE_UNBLOCK=1 poke_run "$pid" "$name" "$sock" || rc=$?
+      if [ "$rc" = 0 ]; then rm -f "$POKES/$pid"; recover_log "refused the open dialog with Esc, and poked"
+      else recover_log "sent Esc to the open dialog; the poke still fails: $POKE_WHY"; fi
+      return 0 ;;
+  esac
+  rm -f "$POKELOG/recover.dialog"
+  wake=${AGENT_BOARD_WAKE_CMD:-$(peer_conf local wake)}
+  [ -n "$wake" ] && [ -n "$st" ] && step_due "$POKELOG/recover.wake" || return 0
+  now_e > "$POKELOG/recover.wake"
+  if "${wake/#\~/$HOME}" "$pid" "$name" "$sock" >/dev/null 2>&1 </dev/null; then recover_log "sent it a session message"
+  else recover_log "the session message failed"; fi
+}
+# The last thing the session got was "you have hit your limit". It comes back by itself
+# when the limit resets, and the human can do nothing before that.
+at_usage_limit() {   # at_usage_limit <pid>
+  local sid f
+  sid=$(cc_meta "$1" sessionId) || return 1
+  case "$sid" in ''|*[!A-Za-z0-9-]*) return 1 ;; esac
+  for f in "${AGENT_BOARD_CC_PROJECTS:-$HOME/.claude/projects}"/*/"$sid.jsonl"; do
+    [ -f "$f" ] || continue
+    tail -n 40 "$f" | python3 -c '
+import json, sys
+last = None
+for line in sys.stdin:
+    try: m = json.loads(line)
+    except ValueError: continue
+    if isinstance(m, dict) and m.get("type") == "assistant": last = m
+sys.exit(0 if last and last.get("isApiErrorMessage") and last.get("error") == "rate_limit" else 1)' && return 0
+  done
+  return 1
+}
+LIMIT_HOLD=21600   # a usage limit longer than this pages after all
+
 cmd__page() {
   local dry=0 c row where pid name st beat cmd after hold out n since why h mark="$POKELOG/paged"
   [ "${1:-}" = --dry-run ] && dry=1
@@ -4010,11 +4078,24 @@ cmd__page() {
     [ "$ep" -gt "$beat" ] || msg_unread "$f" "$pid" "$floor" "$READ/$pid" || continue
     n=$((n + 1)); { [ "$since" = 0 ] || [ "$ep" -lt "$since" ]; } && since=$ep
   done
-  if [ "$n" = 0 ]; then [ "$dry" = 1 ] || rm -f "$mark"; return 0; fi
+  if [ "$n" = 0 ]; then [ "$dry" = 1 ] || rm -f "$mark" "$POKELOG"/recover.wake "$POKELOG"/recover.dialog; return 0; fi
+  [ "$st" != busy ] || return 0
+  # How long it has been stuck: since the oldest waiting message, or its last turn.
+  local stuck=$since; [ "$beat" -gt "$stuck" ] && stuck=$beat
+  stuck=$(( $(now_e) - stuck ))
+  after=${AGENT_BOARD_RECOVER_AFTER:-$(peer_conf local recover_after)}
+  case "$after" in ''|*[!0-9]*) after=600 ;; esac
+  [ "$dry" = 1 ] || [ "$stuck" -lt "$after" ] || recover "$pid" "$name" "$st"
   after=${AGENT_BOARD_PAGE_AFTER:-$(peer_conf local page_after)}
-  case "$after" in ''|*[!0-9]*) after=900 ;; esac
-  [ "$st" != busy ] && [ $(( $(now_e) - since )) -ge "$after" ] \
-    && [ $(( $(now_e) - beat )) -ge "$after" ] || return 0
+  case "$after" in ''|*[!0-9]*) after=3600 ;; esac
+  [ "$stuck" -ge "$after" ] || return 0
+  # A recovery step in this run may have worked: look at the state again.
+  st=$(cc_meta "$pid" status) || st=""
+  [ "$st" != busy ] || return 0
+  if [ "$stuck" -lt "$LIMIT_HOLD" ] && at_usage_limit "$pid"; then
+    [ "$dry" = 0 ] || printf 'no page: %s is at its usage limit\n' "$c"
+    return 0
+  fi
   [ "$(cat "$mark" 2>/dev/null)" != "$pid" ] || return 0
   hold=${AGENT_BOARD_PAGE_HOLD:-$(peer_conf local page_hold)}
   if [[ "$hold" =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]]; then
@@ -4026,6 +4107,8 @@ cmd__page() {
   [ "$why" = poked ] && why="poked, but it took no turn"
   out="$n message(s) to $c unanswered since $(python3 -c 'import sys,time; print(time.strftime("%H:%M %Z", time.localtime(int(sys.argv[1]))))' "$since")."
   [ -z "$why" ] || out="$out Last poke: $why."
+  [ ! -e "$POKELOG/recover.wake" ] || out="$out A session message did not wake it."
+  [ "$(cat "$POKELOG/recover.dialog" 2>/dev/null)" != "done" ] || out="$out Esc did not clear the dialog."
   if [ "$dry" = 1 ]; then printf 'would page: %s\n' "$out"; return 0; fi
   cmd=${AGENT_BOARD_PAGE_CMD:-$(peer_conf local page)}
   [ -n "$cmd" ] || { printf 'no page command set ([local] page in machines.local)\n' >&2; return 1; }

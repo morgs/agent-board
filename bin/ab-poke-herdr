@@ -57,8 +57,20 @@ done
 # Each refusal says why in one line on stderr; the board shows it to the sender and
 # keeps it in pokelog/.
 no() { printf '%s\n' "$2" >&2; exit "$1"; }
-info=$("$herdr" agent get "$pane" 2>/dev/null) || no 75 "herdr does not answer for its pane $pane"
-status=$(printf '%s' "$info" | sed -n 's/.*"agent_status":"\([a-z_]*\)".*/\1/p')
+state() {
+  info=$("$herdr" agent get "$pane" 2>/dev/null) || no 75 "herdr does not answer for its pane $pane"
+  status=$(printf '%s' "$info" | sed -n 's/.*"agent_status":"\([a-z_]*\)".*/\1/p')
+}
+state
+# `agentboard _page` sets this for a dialog that has been open for `unblock_after`
+# seconds. Esc refuses a dialog and never approves it. One press, then the normal checks.
+if [ "${AGENT_BOARD_POKE_UNBLOCK:-0}" = 1 ] && [ "$status" = blocked ]; then
+  "$herdr" agent send-keys "$pane" esc >/dev/null 2>&1 || no 75 "a dialog is open in its pane, and Esc could not be sent"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep "${AGENT_BOARD_POKE_SETTLE:-1}"; state
+    case "$status" in idle|done) break ;; esac
+  done
+fi
 agent=$(printf '%s' "$info" | grep -o '"agent":"[a-z]*"' | head -n 1 | sed 's/.*:"\(.*\)"/\1/')
 
 # A working agent collects its mail at its own Stop, and a prompt would type into its

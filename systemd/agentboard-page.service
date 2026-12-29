@@ -6,4 +6,4 @@ After=herdr.service
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/agent-board/bin/agentboard _page
-TimeoutStartSec=2min
+TimeoutStartSec=4min

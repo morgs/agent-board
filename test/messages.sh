@@ -296,6 +296,7 @@ case "\$2" in
   get)    cat "$AGENT_BOARD_DIR/agentinfo" 2>/dev/null || exit 1 ;;
   read)   [ -e "$AGENT_BOARD_DIR/readfail" ] && exit 1; cat "$AGENT_BOARD_DIR/screen" ;;
   prompt) echo "\$3 \$4" >> "$AGENT_BOARD_DIR/prompted" ;;
+  send-keys) echo "\$4" >> "$AGENT_BOARD_DIR/keys"; [ -e "$AGENT_BOARD_DIR/stuck" ] || sed -i.bak s/blocked/idle/ "$AGENT_BOARD_DIR/agentinfo" ;;
 esac
 EOF
 chmod +x "$FAKEBIN/herdr"
@@ -439,6 +440,14 @@ agentinfo claude working
 check 'herdr says working: not poked, exit 75' "$(poke)" "75/"
 agentinfo claude blocked
 check 'herdr says blocked: not poked, exit 75' "$(poke)" "75/"
+check 'and no key is sent' "$(cat "$AGENT_BOARD_DIR/keys" 2>/dev/null)" ""
+export AGENT_BOARD_POKE_UNBLOCK=1 AGENT_BOARD_POKE_SETTLE=0
+check 'told to unblock: Esc, then the poke' "$(poke) $(cat "$AGENT_BOARD_DIR/keys")" "$POKED esc"
+rm -f "$AGENT_BOARD_DIR/keys"
+check 'no dialog: the poke, and no Esc' "$(poke) $(cat "$AGENT_BOARD_DIR/keys" 2>/dev/null)" "$POKED "
+agentinfo claude blocked; touch "$AGENT_BOARD_DIR/stuck"
+check 'the dialog stays: one Esc, no poke' "$(poke) $(cat "$AGENT_BOARD_DIR/keys")" "75/ esc"
+rm -f "$AGENT_BOARD_DIR/stuck" "$AGENT_BOARD_DIR/keys"; unset AGENT_BOARD_POKE_UNBLOCK AGENT_BOARD_POKE_SETTLE
 agentinfo claude unknown
 check 'herdr does not know the state: exit 75' "$(poke)" "75/"
 rm -f "$AGENT_BOARD_DIR/agentinfo"
