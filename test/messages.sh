@@ -348,6 +348,20 @@ for level in '● high' '◐ medium'; do
     check "a two-row draft below an effort label ($level): exit 75" "$(poke)" "75/"
   done
 done
+# a space has no colour of its own, so Claude may draw the one next to a label in
+# the style of the dashes or in that of the label
+for top in "$(printf '%s \033[0m\033[38;2;168;168;168m● high · /effort \033[0m\033[38;2;0;0;0m\033[48;2;220;38;38m JARVIS \033[0m%s─' "$DASHES" "$red")" \
+           "$(printf '%s\033[0m\033[38;2;168;168;168m ● high · /effort\033[0m%s GRC ─' "$DASHES" "$red")" \
+           "$(printf '%s \033[0m\033[38;2;168;168;168mGRC\033[0m%s ─' "$DASHES" "$red")"; do
+  spaced() { printf '\033[0m%s%s\033[0m\r\n%s\r\n\033[0m%s%s\033[0m\r\n' "$red" "$top" "$1" "$red" "$DASHES" > "$AGENT_BOARD_DIR/screen"; }
+  spaced "$(printf '❯\302\240')"
+  check 'the label spaces in either style: poked' "$(poke)" "$POKED"
+  spaced "$(printf '❯\302\240\033[0mhalf a thought')"
+  check 'a draft below such a rule: exit 75' "$(poke)" "75/"
+done
+# a rule has nothing but its label in it: a cursor there is some other screen
+top=$(printf '%s \033[0m\033[7mG\033[0m%sRC ─' "$DASHES" "$red"); spaced "$(printf '❯\302\240')"
+check 'a reverse-video cell in the rule: exit 75' "$(poke)" "75/"
 # the box must be the last thing on screen: an older empty box does not count
 screen "$(printf '❯\302\240\r')"
 printf '%s\n' "$(printf '❯\302\240\033[0mhalf a thought\r')" >> "$AGENT_BOARD_DIR/screen"

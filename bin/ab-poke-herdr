@@ -75,9 +75,9 @@ esac
 # The box must be the last thing on screen, so an older box higher up does not count.
 #   Claude  a rule (its colour follows the permission mode, and the session
 #           name may sit in it, plain or on a label colour, and an effort label
-#           such as "● high · /effort" before that), the row "❯" and a
-#           no-break space alone or with a dim suggestion, a rule; below it only
-#           the ⏵⏵ mode row, with the fields Claude adds to it.
+#           such as "● high · /effort" before that; read without its colours),
+#           the row "❯" and a no-break space alone or with a dim suggestion, a
+#           rule; below it only the ⏵⏵ mode row, with the fields Claude adds to it.
 #   Codex   a blank row on the box colour, the › row with the dim placeholder,
 #           a blank row, the status row, the shortcuts row (with or without the
 #           warning hint at its right).
@@ -101,9 +101,10 @@ printf '%s\n' "$screen" | LC_ALL=C awk -v agent="$agent" '
     fg = E "(38;2;[0-9]+;[0-9]+;[0-9]+|38;5;[0-9]+|3[0-7]|9[0-7])m"
     bg = E "(48;2;[0-9]+;[0-9]+;[0-9]+|48;5;[0-9]+|4[0-7]|10[0-7])m"
     rule = "^" Z F
-    # the effort label sits before the session name; its glyph changes with the level
-    effort = Z F " [^\033\001\002 ]+ [a-z]+ " dot " /effort "
-    rule_top = rule "(" R ")+(( " T "* " R ")?|(" effort ")?" Z F B " " T "* " Z F R "|" effort Z F "( " T "* )?(" R ")+)" Z "$"
+    # The top rule may carry labels (the effort level, the session name on a colour of
+    # its own). Its text is compared without colours: the space next to a label is
+    # drawn in the style of either side, and that must not decide a poke.
+    top = "^(" R ")+(( |" B ")" T "*" B "?" T "*" R ")?$"
     rule_bot = rule "(" R ")+" Z "$"
     prompt_c = "^\342\235\257\302\240(" Z "(" E "2m" T "*" Z ")?)?$"
     box = F "?" B
@@ -122,9 +123,9 @@ printf '%s\n' "$screen" | LC_ALL=C awk -v agent="$agent" '
     field = "(esc to interrupt|\342\206\223 to manage|PR #[0-9]+|" count "(, " count ")*)"
     cfoot = "^  \342\217\265\342\217\265 " mode "( [(]shift[+]tab to cycle[)])?( " dot " " field ")*$"
   }
-  # Claude moves the style breaks in its footer between versions, so that row is
-  # compared without its colour, dim and underline. Reverse video, bold and a
-  # background stay in, and match nothing.
+  # Claude moves the style breaks in its footer and its top rule, so those rows are
+  # compared without colour, dim and underline. Reverse video, bold and a background
+  # stay in; they match nothing, but for the one background a rule label may have.
   function plain(s) { gsub(E "[024]m", "", s); gsub(F, "", s); return s }
   { sub(/\r$/, ""); gsub(/[\001\002]/, "?"); gsub(fg, F); gsub(bg, B); l[NR] = $0 }
   END {
@@ -132,7 +133,7 @@ printf '%s\n' "$screen" | LC_ALL=C awk -v agent="$agent" '
       for (n = NR; n >= 1 && l[n] ~ /^ *$/; n--) ;
       while (n >= 1 && plain(l[n]) ~ cfoot) n--
       if (n < 3) exit 3
-      exit !(l[n] ~ rule_bot && l[n - 1] ~ prompt_c && l[n - 2] ~ rule_top)
+      exit !(l[n] ~ rule_bot && l[n - 1] ~ prompt_c && l[n - 2] ~ rule && plain(l[n - 2]) ~ top)
     }
     for (n = NR; n >= 1 && l[n] == ""; n--) ;
     if (n < 5) exit 3

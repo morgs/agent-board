@@ -1011,8 +1011,8 @@ means it cannot be poked at all (no pane, or an agent the poke does not know). `
   human has half typed. So it pokes only a pane whose screen ends, style for style, in
   the empty box that agent draws; only the free text in it and the colours may vary,
   since a theme or a new version changes those. A suggestion is told from a draft by
-  its dim style, never by a colour. For Claude: a rule (the session name may sit in
-  it), the row `❯` and a no-break space, alone or with a dim suggestion, then a rule,
+  its dim style, never by a colour. For Claude: a rule (an effort label and the
+  session name may sit in it, compared without colours), the row `❯` and a no-break space, alone or with a dim suggestion, then a rule,
   with only the `⏵⏵` mode row below it (its mode, then the fields Claude adds:
   counts of what runs, the PR, `esc to interrupt`), whose text is compared without its colours.
   For Codex, the last rows on screen: a blank row on the box colour, the `›` row with
