@@ -204,11 +204,38 @@ sed -i.bak 's/"status":"idle"/"status":"busy"/' "$STUBJSON"
 AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
 check 'busy: dropped, not poked' "$(cat "$AGENT_BOARD_DIR/poked")$(ls "$AGENT_BOARD_DIR/pokes")" ""
 sed -i.bak 's/"status":"busy"/"status":"idle"/' "$STUBJSON"
-# a draft left for hours does not keep the target queued for ever
+# unread mail keeps the target queued, however long the refusal lasts
 AGENT_BOARD_POKE_CMD=$LATER "$AB" tell dozing 'left overnight' >/dev/null 2>&1
 echo 1 > "$AGENT_BOARD_DIR/pokes/$IDLE"
+AGENT_BOARD_POKE_CMD=$LATER "$AB" _repoke
+check 'refused for hours: still queued' "$(ls "$AGENT_BOARD_DIR/pokes")" "$IDLE"
+# "shell" and "waiting" are not a turn: no Stop comes, so the poke is not dropped
+for st in shell waiting; do
+  : > "$AGENT_BOARD_DIR/poked"
+  sed -i.bak "s/\"status\":\"[a-z]*\"/\"status\":\"$st\"/" "$STUBJSON"
+  AGENT_BOARD_POKE_CMD=$LATER "$AB" _repoke
+  check "$st: a refused poke stays queued" "$(ls "$AGENT_BOARD_DIR/pokes")" "$IDLE"
+  AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
+  has   "$st: poked" "$(cat "$AGENT_BOARD_DIR/poked")" "$IDLE dozing"
+  : > "$AGENT_BOARD_DIR/poked"
+  AGENT_BOARD_POKE_CMD=$POKE "$AB" _poke "$IDLE"
+  has   "$st: a relayed message pokes it" "$(cat "$AGENT_BOARD_DIR/poked")" "$IDLE dozing"
+  AGENT_BOARD_POKE_CMD=$LATER "$AB" _poke "$IDLE"
+done
+sed -i.bak 's/"status":"waiting"/"status":"idle"/' "$STUBJSON"
+: > "$AGENT_BOARD_DIR/poked"
+# the sender gets the reason, and the board keeps it with the screen
+WHY=$AGENT_BOARD_DIR/why.sh
+printf '#!/bin/sh\necho "a dialog is open" >&2\necho shot > "$AGENT_BOARD_POKE_SCREEN"\nexit 75\n' > "$WHY"; chmod +x "$WHY"
+out=$(AGENT_BOARD_POKE_CMD=$WHY "$AB" tell dozing 'why not' 2>&1)
+has   'the sender is told why' "$out" 'could not be poked now (a dialog is open)'
+AGENT_BOARD_POKE_CMD=$WHY "$AB" _repoke
+check 'the reason is logged once, not on each tick' "$(grep -c 'a dialog is open' "$AGENT_BOARD_DIR/pokelog/$IDLE")" 1
+check 'with the screen it refused' "$(cat "$AGENT_BOARD_DIR/pokelog/$IDLE.screen")" shot
+check 'and no temp file' "$(ls "$AGENT_BOARD_DIR/pokelog" | grep -c 'screen\.')" 0
 AGENT_BOARD_POKE_CMD=$POKE "$AB" _repoke
-check 'past the TTL: dropped, not poked' "$(cat "$AGENT_BOARD_DIR/poked")$(ls "$AGENT_BOARD_DIR/pokes")" ""
+has   'a poke that lands is logged too' "$(tail -n 1 "$AGENT_BOARD_DIR/pokelog/$IDLE")" 'poked'
+: > "$AGENT_BOARD_DIR/poked"
 # a tick killed part way through (the Stop hook at its timeout) loses no poke
 AGENT_BOARD_POKE_CMD=$LATER "$AB" tell dozing 'the tick died' >/dev/null 2>&1
 sleep 0 & DEADTICK=$!; wait "$DEADTICK"
@@ -286,7 +313,7 @@ fi
 env HERDR_PANE_ID=w9:p9 "${inpane_cmd[@]}" </dev/null >/dev/null 2>&1 & INPANE=$!; disown $INPANE 2>/dev/null; FAKES+=("$INPANE")
 sleep 0.2
 HP=${AB%/agentboard}/ab-poke-herdr
-poke() { rm -f "$AGENT_BOARD_DIR/prompted"; PATH="$FAKEBIN:$PATH" "$HP" "${1:-$INPANE}"; echo "$?/$(cat "$AGENT_BOARD_DIR/prompted" 2>/dev/null)"; }
+poke() { rm -f "$AGENT_BOARD_DIR/prompted"; PATH="$FAKEBIN:$PATH" "$HP" "${1:-$INPANE}" 2>/dev/null; echo "$?/$(cat "$AGENT_BOARD_DIR/prompted" 2>/dev/null)"; }
 POKED="0/w9:p9 you have mail, run agentboard inbox"
 agentinfo() { printf '{"result":{"agent":{"agent":"%s","agent_status":"%s","pane_id":"w9:p9"}}}\n' "$1" "$2" > "$AGENT_BOARD_DIR/agentinfo"; }
 # Claude's box, as read from a live pane: a ─── rule above (the session name may sit
@@ -362,6 +389,21 @@ done
 # a rule has nothing but its label in it: a cursor there is some other screen
 top=$(printf '%s \033[0m\033[7mG\033[0m%sRC ─' "$DASHES" "$red"); spaced "$(printf '❯\302\240')"
 check 'a reverse-video cell in the rule: exit 75' "$(poke)" "75/"
+# each refusal says why, on stderr
+why() { PATH="$FAKEBIN:$PATH" AGENT_BOARD_POKE_SCREEN="$AGENT_BOARD_DIR/shot" "$HP" "$INPANE" 2>&1 >/dev/null; echo "$?"; }
+screen "$(printf '❯\302\240\033[0mhalf a thought\r')"
+has 'a draft: says so' "$(why)" "there is text in its input box
+75"
+has 'and keeps the screen' "$(cat "$AGENT_BOARD_DIR/shot")" 'half a thought'
+printf 'Do you want to proceed?\r\n 1. Yes\r\n 2. No\r\n' > "$AGENT_BOARD_DIR/screen"
+has 'an unknown screen: says so' "$(why)" "does not end in an empty input box"
+agentinfo claude blocked; has 'a dialog: says so' "$(why)" "a dialog is open"
+agentinfo claude working; has 'working: says so' "$(why)" "it is working"
+rm -f "$AGENT_BOARD_DIR/agentinfo"; has 'no herdr: says so' "$(why)" "herdr does not answer"
+printf '{"result":{"agent":{"agent":null,"agent_status":"idle","pane_id":"w9:p9"}}}\n' > "$AGENT_BOARD_DIR/agentinfo"
+has 'an agent herdr does not recognise now: tried again' "$(why)" "herdr does not recognise the agent in its pane
+75"
+agentinfo claude idle
 # the box must be the last thing on screen: an older empty box does not count
 screen "$(printf '❯\302\240\r')"
 printf '%s\n' "$(printf '❯\302\240\033[0mhalf a thought\r')" >> "$AGENT_BOARD_DIR/screen"

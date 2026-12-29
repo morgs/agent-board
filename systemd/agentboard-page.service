@@ -1,0 +1,9 @@
+[Unit]
+Description=Agent board: retry refused pokes, page when mail to the coordinator stays unanswered
+After=herdr.service
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/agent-board/bin/agentboard _page
+TimeoutStartSec=2min

@@ -987,11 +987,12 @@ bookkeeping stays in one place.
 
 **A poke that cannot land now is tried again.** When the poke command fails, the
 target goes into `pokes/` and the next tick tries again. A tick is a relay pass, a
-peer import, or the Stop hook of any local agent. The target leaves the queue when the
-poke lands, when it has read its mail, when it goes busy (its own Stop delivers the
-mail), when it ends, or after `AGENT_BOARD_POKE_TTL` seconds. A non-Claude target has
-no status for the board to read, so it stays queued until the poke lands or it reads
-its mail; it is queued only when the poke command exits 75, since any other failure
+peer import, the Stop hook of any local agent, or the page timer (below). The target
+leaves the queue when the poke lands, when it has read its mail, when it goes busy (its
+own Stop delivers the mail), or when it ends; there is no time limit while it has unread mail. Only `busy`
+counts as busy: a Claude session in `shell` or `waiting` is not in a turn, so no Stop
+comes to deliver the mail. A non-Claude target has no status for the board to read, so
+it stays queued until the poke lands or it reads its mail; it is queued only when the poke command exits 75, since any other failure
 means it cannot be poked at all (no pane, or an agent the poke does not know). `ab-poke-herdr` uses this on purpose:
 
 - A Codex app-server daemon pid hosts several sessions, and its environment names the
@@ -1026,6 +1027,41 @@ means it cannot be poked at all (no pane, or an agent the poke does not know). `
   visible --format ansi`, the bottom rows, with names and paths taken out). One gap stays open: the screen is
   read once and the prompt sent after it, so text typed in between is sent with the
   poke. Only a herdr prompt that types into an empty box only can close it.
+
+**A refused poke says why.** The poke command writes one line on stderr. `tell` shows it
+to the sender, and the board adds it to `pokelog/<pid>` when it changes. When
+`ab-poke-herdr` does not accept the screen, `pokelog/<pid>.screen` holds its bottom
+rows. A new version of an agent that draws its box another way shows there: turn that
+file into a test screen. `sweep` drops these files after 7 days.
+
+### Paging the human when the coordinator does not answer
+
+`check` and `tell` warn the agents that the coordinator is offline. `agentboard _page`
+tells the human. A timer runs it, so it needs no agent to be awake. Each run first
+retries the queued pokes. It then sends one page when both are true:
+
+- mail sent directly to the coordinator has waited `page_after` seconds (900);
+- the coordinator is not busy, and has taken no turn in that time.
+
+The reason does not matter: a refused poke, an open dialog, or no usage left. The page
+holds the count, the time and the reason of the last poke, and no message text, since
+the page service can be public. There is one page for each wait. A page that the service
+refuses is sent again on the next run. It does not page for a coordinator that is not on
+the board, or one that hangs in the middle of a turn.
+
+    # machines.local on the coordinator's machine
+    [local]
+    page       = ~/path/to/page.sh
+    page_after = 900
+    page_hold  = 22-06      # optional: no page in these hours
+
+    ln -s ~/agent-board/systemd/agentboard-page.{service,timer} ~/.config/systemd/user/
+    # the times in the page and in page_hold are in the time zone of the service
+    systemctl --user edit agentboard-page.service      # [Service] Environment=TZ=<zone>
+    systemctl --user daemon-reload
+    systemctl --user enable --now agentboard-page.timer
+
+`agentboard _page --dry-run` prints the page it would send now.
 
 ## Claude Code integration (automatic, via global hooks)
 
@@ -1572,7 +1608,9 @@ exactly the failure this board exists to prevent.
 | `AGENT_BOARD_COORDINATOR_WAIT` | `300` | seconds mail to a coordinator that is not busy may sit unanswered, with no turn since, before it counts as offline |
 | `AGENT_BOARD_WAIT_POLL` | `3` | how often `tell --wait` looks for the reply |
 | `AGENT_BOARD_POKE_CMD` | unset | run as `<cmd> <pid> <name> <socket>` to wake an idle target |
-| `AGENT_BOARD_POKE_TTL` | `14400` | how long a poke that could not land is tried again |
+| `AGENT_BOARD_PAGE_CMD` | `[local] page` | run as `<cmd> --title T --priority high -m TEXT` when mail to the coordinator stays unanswered |
+| `AGENT_BOARD_PAGE_AFTER` | `[local] page_after`, else `900` | seconds that mail waits, with no turn by the coordinator, before the page |
+| `AGENT_BOARD_PAGE_HOLD` | `[local] page_hold`, else none | hours with no page, such as `22-06`; the page goes when they end |
 | `AGENT_BOARD_CC_SESSIONS` | `~/.claude/sessions` | where Claude's own session metadata is read from |
 | `AGENT_BOARD_OVERRIDE` | unset | set on a command to bypass the git/repo gate |
 | `AGENT_BOARD_SSH` | `ssh` | the ssh client the relay, `deploylock` and `env take` use to reach a peer |
