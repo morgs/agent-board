@@ -186,16 +186,13 @@ want 'and shows as held'           'HELD'              "$("$AB" vault status)"
 want 'check names the holder'      'LEASE HELD'        "$(cd "$D" && "$AB" check)"
 want 'freeing it works'            'lease released'    "$("$AB" vault free)"
 want 'freeing twice is not an error' 'already free'    "$("$AB" vault free)"
-# A genuinely dead pid: our own child, killed and reaped, so `kill -0` cannot
-# race us. (A pid from a subshell is not ours to `wait` for, which made an
-# earlier version of this case depend on how fast a `sleep 0.01` exited.)
-# `trap - EXIT` before the exec is not tidiness: a backgrounded child inherits
-# this shell's EXIT trap, and if the kill lands before the fork has exec'd
-# sleep, the dying child runs cleanup and rm -rf's the whole test tree out from
-# under the suite. That race is won or lost on machine load, which is exactly
-# the kind of failure nobody believes is real.
-{ trap - EXIT; exec sleep 30; } </dev/null >/dev/null 2>&1 & DEAD=$!
-kill "$DEAD" 2>/dev/null; wait "$DEAD" 2>/dev/null
+# A genuinely dead pid: our own child, exited and reaped, so `kill -0` cannot race us.
+# (A pid from a subshell is not ours to `wait` for.) It exits by itself and is never
+# killed: a kill that lands before the fork has exec'd makes the dying child run this
+# shell's EXIT trap, which rm -rf's the whole test tree out from under the suite. A
+# `trap - EXIT` in the child leaves a gap before that line, and a loaded machine finds it.
+sleep 0 </dev/null >/dev/null 2>&1 & DEAD=$!
+wait "$DEAD" 2>/dev/null
 mkdir -p "$AGENT_BOARD_DIR/locks/vault.lease"
 printf 'pid: %s\nname: ghost\nfile: vault.yml\nsince: now\n' "$DEAD" > "$AGENT_BOARD_DIR/locks/vault.lease/owner"
 want 'a lease whose owner has died is cleared on read' 'vault lease: free' "$("$AB" vault status)"
