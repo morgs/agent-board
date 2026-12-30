@@ -180,7 +180,15 @@ git -C "$O" checkout -q -b demo main; git -C "$O" commit -q --allow-empty -m d
 git -C "$O" checkout -q main; git -C "$O" merge -q --no-ff -m 'merge demo' demo
 git -C "$O" worktree add -q -b refs/heads/demo "$T/app-odd" main 2>/dev/null
 git -C "$T/app-odd" commit -q --allow-empty -m 'not merged'
-wt tagged; git -C "$T/app-tagged" commit -q --allow-empty -m 'not merged'; git -C "$O" tag feat/tagged main
+wt tagged open; git -C "$O" tag feat/tagged main
+# A merge commit with a change of its own, on a branch whose one other commit is
+# on main by cherry-pick. And a merged branch whose name is another's plus U+00A0.
+wt resolved open; R=$(git -C "$O" rev-parse feat/resolved)
+echo x > "$O/moves.txt"; git -C "$O" add moves.txt; git -C "$O" commit -qm 'main moves on'
+git -C "$T/app-resolved" merge -q --no-ff --no-commit main 2>/dev/null
+echo only-here > "$T/app-resolved/resolution.txt"; git -C "$T/app-resolved" add resolution.txt; git -C "$T/app-resolved" commit -qm 'merge main'
+git -C "$O" cherry-pick "$R" >/dev/null 2>&1; git -C "$O" push -q origin main
+wt nbsp open; git -C "$O" branch $'feat/nbsp\xc2\xa0' main
 # A folder in the checkout with the name of a branch.
 bo folder; mkdir -p "$O/feat/folder"
 REFS=$(git -C "$O" ls-remote origin)                        # origin must read the same at the end
@@ -257,6 +265,10 @@ out=$(clean demo)
 want 'a branch, not one that has refs/heads/ in its name' 'app: removed 1 of the 1 you named (demo)' "$out"
 yes_ 'and the odd one is still there'       '[ -d "$T/app-odd" ] && git -C "$O" show-ref -q --verify refs/heads/refs/heads/demo'
 want 'a tag with the name of an unmerged branch does not make it merged' 'not merged into main yet' "$(clean feat/tagged)"
+yes_ 'git cherry alone calls feat/resolved landed' '[ "$(git -C "$O" cherry origin/main feat/resolved | cut -c1 | sort -u)" = - ]'
+want 'a merge commit with its own change is not on main' 'not merged into main yet' "$(clean feat/resolved)"
+want 'a merged branch with nearly the same name does not count' 'not merged into main yet' "$(clean feat/nbsp)"
+yes_ 'and both are still there'             'kept resolved nbsp'
 out=$(clean feat/folder)
 want 'a branch with the name of a folder: only that one' 'app: removed 1 of the 1 you named (feat/folder)' "$out"
 yes_ 'and nothing else went'                'kept plain local theirs'

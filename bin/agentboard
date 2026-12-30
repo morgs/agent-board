@@ -2679,7 +2679,7 @@ import datetime, glob, json, os, shutil, subprocess, sys, time
 
 base = os.environ["BASE"]
 mode = os.environ["MODE"]          # report | dry | clean
-merged = {b.strip() for b in os.environ["MERGED"].split("\n") if b.strip()}
+merged = set(os.environ["MERGED"].split("\n")) - {""}   # exact: a name can end in U+00A0
 
 def git(*args, cwd=None):
     return subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True)
@@ -2728,10 +2728,14 @@ def beyond_pr(main, br, pr):
 def cherry_picked(main, br):
     """Commits landed on the base by cherry-pick, with no PR: `git cherry` marks a
     commit `-` when an equivalent patch is already upstream. Every one `-` means
-    nothing on the branch is left to lose."""
+    nothing on the branch is left to lose. It says nothing of a merge commit, which
+    can hold a change of its own, so a branch with one never passes here."""
     up = "refs/remotes/origin/" + base
     if git("-C", main, "rev-parse", "--verify", "--quiet", up).returncode != 0:
         up = "refs/heads/" + base
+    m = git("-C", main, "rev-list", "--merges", up + "..refs/heads/" + br)
+    if m.returncode != 0 or m.stdout.strip():
+        return False
     r = git("-C", main, "cherry", up, "refs/heads/" + br)
     marks = [l[:1] for l in r.stdout.splitlines() if l.strip()]
     return r.returncode == 0 and bool(marks) and set(marks) == {"-"}
