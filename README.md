@@ -164,8 +164,8 @@ classification cannot save you there.
     agentboard editing <path>...       # declare a file as mine (agents without hooks)
     agentboard allow-edit <path>...    # Codex: the user said yes, pass the overlap gate once
     agentboard worktrees               # worktrees whose branch is merged
-    agentboard worktrees --clean       # run the printed cleanup for the merged ones
-    agentboard worktrees --dry-run     # what --clean would do, doing nothing
+    agentboard worktrees --clean <path|branch>...     # remove the ones named, if merged and clean
+    agentboard worktrees --dry-run <path|branch>...   # what --clean would do, doing nothing
     agentboard workspace               # which repos here are worked which way
     agentboard vault take <file>       # exclusive lease over the encrypted files
     agentboard vault free | status
@@ -368,7 +368,7 @@ its branch is merged it is dead weight, and the next agent that needs a tree sho
 reuse the slot rather than pile up another one.
 
     $ agentboard worktrees             # in ~/work/app
-      ~/work/app-widgets  [feat/widget-roles]  MERGED and clean -> git worktree remove ~/work/app-widgets && git -C ~/work/app branch -d feat/widget-roles && git -C ~/work/app push origin --delete feat/widget-roles
+      ~/work/app-widgets  [feat/widget-roles]  MERGED and clean -> git worktree remove ~/work/app-widgets && git -C ~/work/app branch -d feat/widget-roles
       ~/work/app-export   [feat/nightly-export]  branch not merged into main yet
       ~/work/app-hub      [feat/hub-capacity]  an agent is working here
 
@@ -381,7 +381,7 @@ not merged yet, an agent is live in it, and **another tool owns it**.
 catches squash merges, cherry-picks and merges into another base such as `19.0-dev`,
 which leave no ancestry for `git branch --merged` to see; those verdicts name the PR and
 offer `git branch -D`, because `-d` would refuse. Every merged-and-clean verdict prints
-the whole cleanup: worktree, local branch, remote branch.
+the whole local cleanup: worktree and branch.
 
 That last one matters once more than one tool is in play. Agents are told to take
 `../<repo>-<name>`, so a **sibling of the main checkout** is one of ours; another
@@ -389,25 +389,37 @@ agent tool's own worktree directory, `.claude/worktrees/...` and scratchpad tree
 under `/private/tmp` are not, and the tool that made them keeps its own state about
 them. Those are reported — including whether
 their branch is merged, which is worth knowing — but never recommended for removal.
+A tree that the caller names is cleaned wherever it is, except in a
+hidden directory (`.claude/worktrees/...`), which is always a tool's own.
 
 **The report removes nothing.** A worktree can hold uncommitted work the board never
-saw, so a bare `agentboard worktrees` prints the exact cleanup and stops there. The main
-checkout is never listed.
+saw, so a bare `agentboard worktrees` prints the exact cleanup and stops there. It lists
+the merged trees of every agent, not only yours. The main checkout is never listed.
 
-**`--clean` runs that cleanup, and only that.** An agent that made a worktree should
-clean it up when its PR is merged, and a rule that needs reading ("remove it if clean,
-then the branch delete the report prints, `-D` only when it names a PR") made agents
-stop and hand the job to the user. `--clean` takes each MERGED-and-clean verdict and
-runs its printed steps in order, stopping at the first that fails:
+**`--clean` removes the local worktrees and branches that you name, and nothing else.**
+
+    $ agentboard worktrees --clean feat/widget-roles feat/old-export
+
+Name only what you made. The command does not check who made it: every agent works as the
+same git and GitHub user, so neither can say. Without a name it removes nothing and exits 1.
+It never changes origin: when the branch is still there, the line says `origin/<branch> stays`.
+
+A name is a worktree's path or the exact name of a local branch. An unknown name, a
+folder inside a checkout, or a name that is both a checkout and a branch stops the run
+before anything is removed.
+
+A named one is still refused when it is dirty, unmerged, holds ignored data, is in a
+tool's hidden directory, or is in use: another live session started there, holds it, or
+has worked on its branch in the last 2 hours or as its latest place, on either machine.
+
+**This is the close-out step for an agent**, as its last command, from the main checkout:
+name your branches, and report the last line. Do not hand the user a list of git commands.
+
+For each named MERGED-and-clean tree, `--clean` runs its printed steps in order, stopping
+at the first that fails:
 
 1. `git worktree remove <path>`, never `--force`;
-2. `git -C <main checkout> branch -d|-D <branch>`, with the flag the verdict printed;
-3. `git push origin --delete <branch>`, only when the branch is still on origin
-   **and** no open PR has it as its base. Deleting the base of an open PR makes GitHub
-   close that PR (see the stacked-PR gate under
-   [The gates, in the order they fire](#the-gates-in-the-order-they-fire)), so that
-   remote branch is left and the line says which PR holds it. If GitHub cannot be
-   asked, the remote branch is left too.
+2. `git -C <main checkout> branch -d|-D <branch>`, with the flag the verdict printed.
 
 Everything else is skipped and the line gives the reason: dirty, untracked files, not
 merged, another agent in it, another tool's tree, or the tree you are standing in.
@@ -417,26 +429,27 @@ files is skipped as well, unless they are only caches that rebuild themselves
 local DB copy or `.env` is somebody's data. Your own session does not count as an agent
 working in its tree, so run it from the main checkout:
 
-    $ agentboard worktrees --clean     # in ~/work/app
-    removed  ~/work/app-widgets [feat/widget-roles]  (worktree, branch feat/widget-roles, origin/feat/widget-roles)
+    $ agentboard worktrees --clean feat/widget-roles feat/nightly-export     # in ~/work/app
+    removed  ~/work/app-widgets [feat/widget-roles]  (worktree, branch feat/widget-roles; origin/feat/widget-roles stays)
     skipped  ~/work/app-export [feat/nightly-export]  (branch not merged into main yet)
-    skipped  ~/work/app-hub [feat/hub-capacity]  (an agent is working here)
+    app: removed 1 of the 2 you named (app-widgets)
 
 `--dry-run` prints the same lines as `would remove ...` with the commands, and does
 nothing. The exit status is 1 if a step failed.
 
-**Merged branches with no worktree are cleaned too, when they are yours.** A branch whose merged PR another GitHub user opened is never touched, here or on origin (`merged via PR #N by <login>, not yours: left for the owner`); yours means the PR author is the user `gh` is signed in as. A branch left after its
-worktree was removed by hand, or made in the main checkout, is listed when it is not
-the default branch, not checked out anywhere, and merged: by ancestry (`-d`), or by a
-merged PR whose head the branch has not moved past (`-D`; a branch rebased after the
-merge passes when `git cherry` finds every commit upstream). An unmerged branch is
-not listed, and neither is one made from the base and never committed to. A branch
-that PRs have been merged into (`dev` in a `dev -> main` flow) is left on both sides. origin's copy goes only when a merged PR names it, origin still points at
-that PR's head (or at a commit on the base), and no open PR is based on it. A merged
-branch that is still on origin with no PR behind it looks like a long-lived line
-(`19.0-dev`, a dev box branch), so both copies stay and the line says so.
+**A merged branch with no worktree can be named too.** One left after its worktree was
+removed by hand, or made in the main checkout, is listed when it is not the default
+branch, not checked out anywhere, and merged: by ancestry (`-d`), or by a merged PR whose
+head the branch has not moved past (`-D`; a branch rebased after the merge passes when
+`git cherry` finds every commit upstream). An unmerged branch is not listed, and neither
+is one made from the base and never committed to.
 
-    removed  branch feat/old-export (no worktree)  (branch feat/old-export, origin/feat/old-export)
+Three kinds of merged branch are left, named or not: one whose merged PR another GitHub
+user opened, one that PRs have been merged into (`dev` in a `dev -> main` flow), and one
+that is still on origin with no PR behind it, which looks like a long-lived line
+(`19.0-dev`, a dev box branch).
+
+    removed  branch feat/old-export (no worktree)  (branch feat/old-export; origin/feat/old-export stays)
     skipped  branch dev-acorn (no worktree)  (MERGED by cherry-pick ..., but origin/dev-acorn is still there and no merged PR names it (a long-lived branch?) — left)
 
 `.http_cache` and `.terraform` count as caches as well. When one is untracked rather
