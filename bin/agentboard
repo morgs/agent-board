@@ -2668,8 +2668,8 @@ worktrees_report() {   # worktrees_report <repo> [only-this-path] [report|dry|cl
   # A stale local main hides a merge, so test against a fresh origin as well.
   GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch -q origin 2>/dev/null
   WT="$(git -C "$repo" worktree list --porcelain 2>/dev/null)" \
-  MERGED="$(git -C "$repo" branch --merged "$base" --format='%(refname:short)' 2>/dev/null
-            git -C "$repo" branch --merged "origin/$base" --format='%(refname:short)' 2>/dev/null)" \
+  MERGED="$(git -C "$repo" branch --merged "refs/heads/$base" --format='%(refname:lstrip=2)' 2>/dev/null
+            git -C "$repo" branch --merged "refs/remotes/origin/$base" --format='%(refname:lstrip=2)' 2>/dev/null)" \
   LIVE="$(live_others "$me")" ONLY="$only" BASE="$base" MODE="$mode" SELF="$self" \
   SELF_PID="$spid" SELF_SID="$ssid" SELF_AGENT="$sagent" SELF_START="$sstart" NAMES="$names" \
   HISTD="$HISTD" CUTOFF="$(days_ago "$HISTORY_KEEP_DAYS")" RECENT="$STALE_SECS" \
@@ -2679,7 +2679,7 @@ import datetime, glob, json, os, shutil, subprocess, sys, time
 
 base = os.environ["BASE"]
 mode = os.environ["MODE"]          # report | dry | clean
-merged = {b.strip() for b in os.environ["MERGED"].splitlines() if b.strip()}
+merged = {b.strip() for b in os.environ["MERGED"].split("\n") if b.strip()}
 
 def git(*args, cwd=None):
     return subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True)
@@ -2729,10 +2729,10 @@ def cherry_picked(main, br):
     """Commits landed on the base by cherry-pick, with no PR: `git cherry` marks a
     commit `-` when an equivalent patch is already upstream. Every one `-` means
     nothing on the branch is left to lose."""
-    up = "origin/" + base
+    up = "refs/remotes/origin/" + base
     if git("-C", main, "rev-parse", "--verify", "--quiet", up).returncode != 0:
-        up = base
-    r = git("-C", main, "cherry", up, br)
+        up = "refs/heads/" + base
+    r = git("-C", main, "cherry", up, "refs/heads/" + br)
     marks = [l[:1] for l in r.stdout.splitlines() if l.strip()]
     return r.returncode == 0 and bool(marks) and set(marks) == {"-"}
 
@@ -2810,12 +2810,12 @@ self_repo = os.environ["SELF"].rstrip("/")
 here = os.environ["HERE"].rstrip("/")
 
 trees, cur = [], None
-for line in os.environ["WT"].splitlines():
+for line in os.environ["WT"].split("\n"):
     if line.startswith("worktree "):
         cur = {"path": line.split(" ", 1)[1], "branch": None}
         trees.append(cur)
-    elif line.startswith("branch ") and cur is not None:
-        cur["branch"] = line.split(" ", 1)[1].replace("refs/heads/", "")
+    elif line.startswith("branch refs/heads/") and cur is not None:
+        cur["branch"] = line[len("branch refs/heads/"):]
 
 # Branch commands run in the main checkout: run from inside a linked worktree,
 # `git -C <that worktree>` would point at the tree being removed.
@@ -2826,7 +2826,9 @@ main = trees[0]["path"].rstrip("/") if trees else ""
 # there, not who made the tree: the caller names what it made.
 me_pid, me_sid = os.environ["SELF_PID"], os.environ["SELF_SID"]
 me_agent, me_start = os.environ["SELF_AGENT"], when(os.environ["SELF_START"])
-names = [n for n in os.environ["NAMES"].splitlines() if n]
+names = [n for n in os.environ["NAMES"].split("\n") if n]
+if mode != "report" and not names:
+    sys.exit("no name was given. Nothing was removed.")
 now, recent = time.time(), int(os.environ["RECENT"])
 
 def read_rows(path):
@@ -2908,11 +2910,11 @@ def tool_tree(path):
 
 # What the caller named: a worktree's path or a branch. Each must be there.
 name_paths, name_brs = set(), set()
-if names:
+if mode != "report":
     known = {t["path"].rstrip("/") for t in trees[1:]}
     on = {t["branch"]: t["path"].rstrip("/") for t in trees[1:] if t["branch"]}
     # The names git lists, not what it can resolve: feat/x~1 is a commit, no branch.
-    local = set(git("-C", main, "for-each-ref", "refs/heads", "--format=%(refname:lstrip=2)").stdout.split())
+    local = set(git("-C", main, "for-each-ref", "refs/heads", "--format=%(refname:lstrip=2)").stdout.split("\n")) - {""}
     bad = []
     for n in names:
         p = os.path.realpath(n)
@@ -2949,7 +2951,7 @@ for i, t in enumerate(trees):
     if only and path != only:
         continue
     br = t["branch"] or "(detached)"
-    if names and path not in name_paths:
+    if mode != "report" and path not in name_paths:
         continue
     sibling = os.path.dirname(path) == ours
     if mode != "report" and (here == path or here.startswith(path + "/")):
@@ -3008,28 +3010,28 @@ def never_committed(br, sha):
     # Created from HEAD after committing on a detached HEAD has the same one-line
     # reflog; its tip came into the base by a merge, so it is not on this line.
     if first_parent is None:
-        first_parent = set(git("-C", main, "rev-list", "--first-parent", base).stdout.split())
+        first_parent = set(git("-C", main, "rev-list", "--first-parent", "refs/heads/" + base).stdout.split())
     return sha in first_parent
 
 def branch_rows():
     """Each row: (branch, note, flag). flag is "-d"/"-D" when --clean may act, None
     when the line is only a skip."""
-    if only or not main or names and not name_brs:
+    if only or not main or mode != "report" and not name_brs:
         return []
     early = []
     held = {t["branch"] for t in trees if t["branch"]}
     base_tips = {tip(main, base),
-                 git("-C", main, "rev-parse", "--verify", "--quiet", "origin/" + base).stdout.strip()}
+                 git("-C", main, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + base).stdout.strip()}
     refs = git("-C", main, "for-each-ref", "refs/heads",
-               "--format=%(refname:short)\t%(objectname)").stdout
+               "--format=%(refname:lstrip=2)\t%(objectname)").stdout
     cands = []
-    for l in refs.splitlines():
+    for l in refs.split("\n"):
         br, _, sha = l.partition("\t")
         if not br or br == base or br in held:
             continue
         if br in merged and (sha in base_tips or never_committed(br, sha)):
             continue                  # no commits of its own yet: made, not merged
-        if names and br not in name_brs:
+        if mode != "report" and br not in name_brs:
             continue
         if mode != "report":
             busy = in_use(br)
@@ -3210,6 +3212,7 @@ cmd_worktrees() {   # cmd_worktrees [dir] | --clean|--dry-run [dir] <path|branch
         return 0 ;;
       -*) printf 'unknown flag: %s\n' "$1" >&2; return 1 ;;
       '') printf 'an empty name: nothing was done\n' >&2; return 1 ;;
+      *[[:cntrl:]]*) printf 'a name with a control character in it: nothing was done\n' >&2; return 1 ;;
       *)  args="$args$1"$'\n' ;;
     esac
     shift
@@ -3224,9 +3227,6 @@ cmd_worktrees() {   # cmd_worktrees [dir] | --clean|--dry-run [dir] <path|branch
     [ -n "$a" ] || continue
     if [ -d "$a" ] && top=$(repo_of "$a") && [ -n "$top" ] \
        && { [ "$mode" = report ] || [ "$(cd "$a" && pwd -P)" = "$top" ]; }; then
-      if [ "$mode" != report ] && git show-ref --verify --quiet "refs/heads/$a" 2>/dev/null; then
-        printf '%s is both a directory and a branch: give the full path. Nothing was done.\n' "$a" >&2; return 1
-      fi
       main=$(git -C "$top" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
       r=$top
       if [ "$mode" != report ] && [ "$top" != "$main" ]; then
@@ -3249,6 +3249,15 @@ cmd_worktrees() {   # cmd_worktrees [dir] | --clean|--dry-run [dir] <path|branch
   fi
   [ -n "$repo" ] || repo=$(repo_of "$PWD")
   [ -n "$repo" ] || { printf 'not in a git repo\n' >&2; return 1; }
+  # As typed, in the repo to act on and in the one the caller stands in: a name
+  # can be a branch of either.
+  [ "$mode" = report ] || while IFS= read -r a; do
+    if [ -n "$a" ] && [ -d "$a" ] && top=$(repo_of "$a") && [ "$(cd "$a" && pwd -P)" = "$top" ] \
+       && { git -C "$repo" show-ref --verify --quiet "refs/heads/$a" 2>/dev/null \
+            || git show-ref --verify --quiet "refs/heads/$a" 2>/dev/null; }; then
+      printf '%s is both a directory and a branch: give the full path. Nothing was done.\n' "$a" >&2; return 1
+    fi
+  done <<< "$args"
   worktrees_report "$repo" "" "$mode" "$names"
 }
 

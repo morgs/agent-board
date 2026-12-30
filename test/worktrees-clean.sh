@@ -171,6 +171,16 @@ git clone -q "$T/origin.git" "$T/second" 2>/dev/null
 git -C "$T/second" config user.email s@s; git -C "$T/second" config user.name s
 git -C "$T/second" checkout -q feat/tipmoved; git -C "$T/second" commit -q --allow-empty -m 'only on origin'
 git -C "$T/second" push -q origin feat/tipmoved 2>/dev/null
+# A worktree with the name of another branch, a branch with the ref prefix in its
+# own name, and a tag on main with the name of an unmerged branch.
+git -C "$O" worktree add -q -b feat/other "$T/app-both" main 2>/dev/null
+git -C "$T/app-both" commit -q --allow-empty -m o; git -C "$O" merge -q --no-ff -m 'merge other' feat/other
+git -C "$O" branch app-both main
+git -C "$O" checkout -q -b demo main; git -C "$O" commit -q --allow-empty -m d
+git -C "$O" checkout -q main; git -C "$O" merge -q --no-ff -m 'merge demo' demo
+git -C "$O" worktree add -q -b refs/heads/demo "$T/app-odd" main 2>/dev/null
+git -C "$T/app-odd" commit -q --allow-empty -m 'not merged'
+wt tagged; git -C "$T/app-tagged" commit -q --allow-empty -m 'not merged'; git -C "$O" tag feat/tagged main
 # A folder in the checkout with the name of a branch.
 bo folder; mkdir -p "$O/feat/folder"
 REFS=$(git -C "$O" ls-remote origin)                        # origin must read the same at the end
@@ -235,7 +245,18 @@ want 'nor is HEAD'                          'Nothing was removed' "$(clean feat/
 want 'a folder inside the checkout'         'Nothing was removed' "$(clean feat/plain feat)"
 git -C "$O" branch app-twin main; git clone -q "$T/origin.git" "$O/app-twin" 2>/dev/null
 want 'a checkout with the name of a branch' 'both a directory and a branch' "$(clean feat/plain app-twin)"
+git -C "$O/app-twin" branch feat/twin; git -C "$O" branch feat/twin main
+want 'and with a branch both repos have'    'both a directory and a branch' "$(clean app-twin feat/twin)"
+yes_ 'which is still in both'               'git -C "$O" show-ref -q --verify refs/heads/feat/twin && git -C "$O/app-twin" show-ref -q --verify refs/heads/feat/twin'
 yes_ 'the good name beside it did not go'   'kept plain local'
+want 'a lone carriage return'               'nothing was done' "$(clean $'\r')"
+want 'a newline does not make two names'    'nothing was done' "$(clean $'feat/plain\nfeat/local')"
+want 'a folder and a branch, from outside the repo' 'both a directory and a branch' "$(cd "$T" && "$AB" worktrees --clean app app-both 2>&1)"
+yes_ 'and that folder is still there'       '[ -d "$T/app-both" ] && git -C "$O" rev-parse -q --verify feat/other >/dev/null'
+out=$(clean demo)
+want 'a branch, not one that has refs/heads/ in its name' 'app: removed 1 of the 1 you named (demo)' "$out"
+yes_ 'and the odd one is still there'       '[ -d "$T/app-odd" ] && git -C "$O" show-ref -q --verify refs/heads/refs/heads/demo'
+want 'a tag with the name of an unmerged branch does not make it merged' 'not merged into main yet' "$(clean feat/tagged)"
 out=$(clean feat/folder)
 want 'a branch with the name of a folder: only that one' 'app: removed 1 of the 1 you named (feat/folder)' "$out"
 yes_ 'and nothing else went'                'kept plain local theirs'
