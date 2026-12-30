@@ -164,7 +164,8 @@ classification cannot save you there.
     agentboard editing <path>...       # declare a file as mine (agents without hooks)
     agentboard allow-edit <path>...    # Codex: the user said yes, pass the overlap gate once
     agentboard worktrees               # worktrees whose branch is merged
-    agentboard worktrees --clean       # run the printed cleanup for the merged ones
+    agentboard worktrees --clean       # remove the merged ones this session made
+    agentboard worktrees --clean <path|branch>...   # only the ones named
     agentboard worktrees --dry-run     # what --clean would do, doing nothing
     agentboard workspace               # which repos here are worked which way
     agentboard vault take <file>       # exclusive lease over the encrypted files
@@ -389,20 +390,45 @@ agent tool's own worktree directory, `.claude/worktrees/...` and scratchpad tree
 under `/private/tmp` are not, and the tool that made them keeps its own state about
 them. Those are reported — including whether
 their branch is merged, which is worth knowing — but never recommended for removal.
+A tree that the calling session made or names is cleaned wherever it is, except in a
+hidden directory (`.claude/worktrees/...`), which is always a tool's own.
 
 **The report removes nothing.** A worktree can hold uncommitted work the board never
-saw, so a bare `agentboard worktrees` prints the exact cleanup and stops there. The main
+saw, so a bare `agentboard worktrees` prints the exact cleanup, says whose each merged
+tree is as far as the board knows, and stops there. The main
 checkout is never listed.
 
-**`--clean` runs that cleanup, and only that.** An agent that made a worktree should
-clean it up when its PR is merged, and a rule that needs reading ("remove it if clean,
-then the branch delete the report prints, `-D` only when it names a PR") made agents
-stop and hand the job to the user. `--clean` takes each MERGED-and-clean verdict and
-runs its printed steps in order, stopping at the first that fails:
+**`--clean` removes what the calling session made, and nothing else.** Every agent works
+as the same git and GitHub user, so neither can say which agent made a tree. The board's
+branch history can (the rows behind [`agentboard who`](#who-held-a-branch)). A tree or
+branch is the caller's when both of these are true:
+
+- the caller's session is the only one with a row on that branch, here or on a peer;
+- the branch was made after that session was first seen, or the session was started in
+  the tree. A reviewer that wrote one file in another agent's tree fails this one.
+
+Without that proof it is listed with the reason and left. The history has a row for a
+session's start, for `hold`, and for each file written with an edit tool. It has no row
+for a file written with a shell command, and it keeps 30 days. An agent restarted under a
+new session id is a different session. For those cases the agent names what it made:
+
+    $ agentboard worktrees --clean ~/work/app-widgets feat/old-export
+
+A named run acts on the named ones only. It still refuses one that is dirty, unmerged,
+holds ignored data, is in a tool's hidden directory, or is in use: another live session
+started there, holds it, or has worked on its branch in the last 2 hours or as its latest
+place, on either machine. An unknown name stops the run before anything is removed. The
+output says what the board knows about a named one.
+
+**This is the close-out step for an agent**, as its last command, from the main checkout:
+run it, and report its last line. Do not hand the user a list of git commands.
+
+For each of the caller's MERGED-and-clean trees, `--clean` runs its printed steps in order, stopping at the first that fails:
 
 1. `git worktree remove <path>`, never `--force`;
 2. `git -C <main checkout> branch -d|-D <branch>`, with the flag the verdict printed;
 3. `git push origin --delete <branch>`, only when the branch is still on origin
+   **and** the local branch was not taken from origin (then someone else pushed it),
    **and** no open PR has it as its base. Deleting the base of an open PR makes GitHub
    close that PR (see the stacked-PR gate under
    [The gates, in the order they fire](#the-gates-in-the-order-they-fire)), so that
@@ -410,7 +436,8 @@ runs its printed steps in order, stopping at the first that fails:
    asked, the remote branch is left too.
 
 Everything else is skipped and the line gives the reason: dirty, untracked files, not
-merged, another agent in it, another tool's tree, or the tree you are standing in.
+merged, not the caller's, another agent in it, another tool's tree, or the tree you are
+standing in.
 `git worktree remove` deletes ignored files without asking, so a tree with ignored
 files is skipped as well, unless they are only caches that rebuild themselves
 (`__pycache__`, `node_modules`, `.venv`, `.pytest_cache` and the like): a gitignored
@@ -421,11 +448,14 @@ working in its tree, so run it from the main checkout:
     removed  ~/work/app-widgets [feat/widget-roles]  (worktree, branch feat/widget-roles, origin/feat/widget-roles)
     skipped  ~/work/app-export [feat/nightly-export]  (branch not merged into main yet)
     skipped  ~/work/app-hub [feat/hub-capacity]  (an agent is working here)
+    skipped  ~/work/app-audit [fix/audit-log]  (not yours: ledger (Marlow) worked on it)
+    app: removed 1 (app-widgets); kept 1 of yours; left 2 worktrees and 4 branches that are not provably yours
 
 `--dry-run` prints the same lines as `would remove ...` with the commands, and does
 nothing. The exit status is 1 if a step failed.
 
-**Merged branches with no worktree are cleaned too, when they are yours.** A branch whose merged PR another GitHub user opened is never touched, here or on origin (`merged via PR #N by <login>, not yours: left for the owner`); yours means the PR author is the user `gh` is signed in as. A branch left after its
+**Merged branches with no worktree are cleaned too, when they are yours** by the same
+history test; the rest are only counted. A branch whose merged PR another GitHub user opened is never touched, named or not, here or on origin (`merged via PR #N by <login>, not yours: left for the owner`). A branch left after its
 worktree was removed by hand, or made in the main checkout, is listed when it is not
 the default branch, not checked out anywhere, and merged: by ancestry (`-d`), or by a
 merged PR whose head the branch has not moved past (`-D`; a branch rebased after the
