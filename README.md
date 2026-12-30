@@ -66,6 +66,8 @@ MIT — see [`LICENSE`](./LICENSE).
                           and session ends that wait for it (end.<pid>.<writer pid>)
       retired/            the person of each session that went, kept for the grace period
       history/<day>.tsv   which session was on which branch, for `who` — kept 30 days
+      made/<day>.jsonl    which session made which worktree and branch, for
+                          `worktrees --clean` — kept 30 days
       theme               one line: which pack of names this machine uses
       themes.local/       packs written here — gitignored, override the shipped ones
       persons.local       session names pinned to a person — gitignored
@@ -369,7 +371,7 @@ its branch is merged it is dead weight, and the next agent that needs a tree sho
 reuse the slot rather than pile up another one.
 
     $ agentboard worktrees             # in ~/work/app
-      ~/work/app-widgets  [feat/widget-roles]  MERGED and clean -> git worktree remove ~/work/app-widgets && git -C ~/work/app branch -d feat/widget-roles && git -C ~/work/app push origin --delete feat/widget-roles
+      ~/work/app-widgets  [feat/widget-roles]  MERGED and clean -> git worktree remove ~/work/app-widgets && git -C ~/work/app branch -d feat/widget-roles && git -C ~/work/app push --force-with-lease=refs/heads/feat/widget-roles:4f1c... origin --delete refs/heads/feat/widget-roles
       ~/work/app-export   [feat/nightly-export]  branch not merged into main yet
       ~/work/app-hub      [feat/hub-capacity]  an agent is working here
 
@@ -382,7 +384,8 @@ not merged yet, an agent is live in it, and **another tool owns it**.
 catches squash merges, cherry-picks and merges into another base such as `19.0-dev`,
 which leave no ancestry for `git branch --merged` to see; those verdicts name the PR and
 offer `git branch -D`, because `-d` would refuse. Every merged-and-clean verdict prints
-the whole cleanup: worktree, local branch, remote branch.
+the whole cleanup: worktree, local branch, and the remote branch when its commit is merged.
+The lease on the remote delete makes git refuse it if someone has pushed since.
 
 That last one matters once more than one tool is in play. Agents are told to take
 `../<repo>-<name>`, so a **sibling of the main checkout** is one of ours; another
@@ -399,25 +402,32 @@ tree is as far as the board knows, and stops there. The main
 checkout is never listed.
 
 **`--clean` removes what the calling session made, and nothing else.** Every agent works
-as the same git and GitHub user, so neither can say which agent made a tree. The board's
-branch history can (the rows behind [`agentboard who`](#who-held-a-branch)). A tree or
-branch is the caller's when both of these are true:
+as the same git and GitHub user, so neither can say which agent made a tree. The board
+can. The PreToolUse hook sees each `git worktree add`, `git checkout -b`, `git switch -c`
+and `git branch <name>` before it runs, and writes the session id, the repo, the paths
+and the names to `made/<day>.jsonl`. A tree or branch is the caller's when both of these
+are true:
 
-- the caller's session is the only one with a row on that branch, here or on a peer;
-- the branch was made after that session was first seen, or the session was started in
-  the tree. A reviewer that wrote one file in another agent's tree fails this one.
+- the caller's session ran a command that names this branch, and for a tree this exact
+  path, in this repo, and git made it within 10 minutes of that. An older tree, or a
+  later one with the same name, does not match;
+- no other session has a row on that branch in the branch history (the rows behind
+  [`agentboard who`](#who-held-a-branch)), here or on a peer.
 
-Without that proof it is listed with the reason and left. The history has a row for a
-session's start, for `hold`, and for each file written with an edit tool. It has no row
-for a file written with a shell command, and it keeps 30 days. An agent restarted under a
-new session id is a different session. For those cases the agent names what it made:
+Work in a tree is not proof: a reviewer that wrote a file there, or a session that held
+it, did not make it. Without proof the tree is listed with the reason and left. The hook
+cannot see a tree made by a script or by another tool, and cannot read a name that is
+in a variable set elsewhere. An agent restarted under a new session id is a different
+session. For those cases the agent names what it made:
 
     $ agentboard worktrees --clean ~/work/app-widgets feat/old-export
 
 A named run acts on the named ones only. It still refuses one that is dirty, unmerged,
 holds ignored data, is in a tool's hidden directory, or is in use: another live session
 started there, holds it, or has worked on its branch in the last 2 hours or as its latest
-place, on either machine. An unknown name stops the run before anything is removed. The
+place, on either machine. A name is a worktree's path or the exact name of a local
+branch. An unknown name, a folder inside a checkout, or a name that is both a checkout
+and a branch stops the run before anything is removed. The
 output says what the board knows about a named one.
 
 **This is the close-out step for an agent**, as its last command, from the main checkout:
@@ -427,8 +437,10 @@ For each of the caller's MERGED-and-clean trees, `--clean` runs its printed step
 
 1. `git worktree remove <path>`, never `--force`;
 2. `git -C <main checkout> branch -d|-D <branch>`, with the flag the verdict printed;
-3. `git push origin --delete <branch>`, only when the branch is still on origin
-   **and** the local branch was not taken from origin (then someone else pushed it),
+3. `git push --force-with-lease=<branch>:<commit> origin --delete <branch>`, only when
+   the branch is still on origin, **and** its commit there is in the merged branch, the
+   merged PR or the base, **and** the local branch was made here and this clone's own push
+   was the first it knew of origin's (else someone else pushed it),
    **and** no open PR has it as its base. Deleting the base of an open PR makes GitHub
    close that PR (see the stacked-PR gate under
    [The gates, in the order they fire](#the-gates-in-the-order-they-fire)), so that
@@ -455,7 +467,7 @@ working in its tree, so run it from the main checkout:
 nothing. The exit status is 1 if a step failed.
 
 **Merged branches with no worktree are cleaned too, when they are yours** by the same
-history test; the rest are only counted. A branch whose merged PR another GitHub user opened is never touched, named or not, here or on origin (`merged via PR #N by <login>, not yours: left for the owner`). A branch left after its
+test; the rest are only counted. A branch whose merged PR another GitHub user opened is never touched, named or not, here or on origin (`merged via PR #N by <login>, not yours: left for the owner`). A branch left after its
 worktree was removed by hand, or made in the main checkout, is listed when it is not
 the default branch, not checked out anywhere, and merged: by ancestry (`-d`), or by a
 merged PR whose head the branch has not moved past (`-D`; a branch rebased after the

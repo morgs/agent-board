@@ -95,6 +95,7 @@ LOCKS="$BOARD/locks"
 WINS="$BOARD/wins"
 RETIRED="$BOARD/retired"           # persons still claimed for sessions that are gone
 HISTD="$BOARD/history"             # which session was on which branch, kept after it has gone
+MADED="$BOARD/made"                # which session ran the command that made a worktree or branch
 DEPLOYLOCK="$BOARD/bin/deploylock"
 PEERCMD="$BOARD/bin/agentboard-peer"
 MACHINES="$BOARD/machines.local"   # optional: the peers this board is mirrored with
@@ -118,7 +119,7 @@ case "$PERSON_GRACE_SECS" in ''|*[!0-9]*) PERSON_GRACE_SECS=86400 ;; esac
 AB_RICH=0
 # Which agent's hook protocol we are speaking. Set by --codex on a hook-* call.
 AB_HOST=claude
-mkdir -p "$SESS" "$MSGS" "$READ" "$PATHSD" "$LOCKS" "$WINS" "$RETIRED" "$HISTD" 2>/dev/null
+mkdir -p "$SESS" "$MSGS" "$READ" "$PATHSD" "$LOCKS" "$WINS" "$RETIRED" "$HISTD" "$MADED" 2>/dev/null
 
 now_h() { date +%Y-%m-%dT%H:%M:%S%z; }
 ago() {   # ago <iso8601> -> "4m" / "3h" / "2d", or "" if it will not parse
@@ -2673,7 +2674,7 @@ worktrees_report() {   # worktrees_report <repo> [only-this-path] [report|dry|cl
             git -C "$repo" branch --merged "origin/$base" --format='%(refname:short)' 2>/dev/null)" \
   LIVE="$(live_others "$me")" ONLY="$only" BASE="$base" MODE="$mode" SELF="$self" \
   SELF_PID="$spid" SELF_SID="$ssid" SELF_AGENT="$sagent" SELF_START="$sstart" NAMES="$names" \
-  HISTD="$HISTD" CUTOFF="$(days_ago "$HISTORY_KEEP_DAYS")" RECENT="$STALE_SECS" \
+  HISTD="$HISTD" MADED="$MADED" CUTOFF="$(days_ago "$HISTORY_KEEP_DAYS")" RECENT="$STALE_SECS" \
   REMOTED="$REMOTED" PEERS="$(peer_labels)" \
   HERE="$(pwd -P)" python3 <<'PY'
 import datetime, glob, json, os, shutil, subprocess, sys, time
@@ -2774,29 +2775,49 @@ def ignored_keep(path):
         keep.append(p)
     return keep
 
+def push_delete(br, oid):
+    """The remote delete, tied to the commit that was checked: a push that lands
+    in between makes git refuse it."""
+    return ["push", "--force-with-lease=refs/heads/%s:%s" % (br, oid), "origin", "--delete", "refs/heads/" + br]
+
+def lands(main, br, oid, pr=None):
+    """Nothing on that origin commit is lost with the branch: it is in the local
+    tip (already found merged), in the merged PR's head or in the base."""
+    return any(oid == t or is_ancestor(main, oid, t)
+               for t in (tip(main, br), (pr or {}).get("headRefOid"), "origin/" + base) if t)
+
 def cleanup(main, path, br, flag):
-    return ("git worktree remove %s && git -C %s branch %s %s && git -C %s push origin --delete %s"
-            % (path, main, flag, br, main, br))
+    cmd = "git worktree remove %s && git -C %s branch %s %s" % (path, main, flag, br)
+    # As of the fetch this run began with.
+    oid = git("-C", main, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + br).stdout.strip()
+    if oid and lands(main, br, oid):
+        cmd += " && git -C %s %s" % (main, " ".join(push_delete(br, oid)))
+    return cmd
 
 def remote_verdict(main, br):
-    """(delete?, why not). The report always prints the remote delete; --clean
-    runs it only when the branch is on origin and no open PR is based on it:
-    deleting the base of an open PR makes GitHub close that PR."""
-    r = git("-C", main, "ls-remote", "--exit-code", "--heads", "origin", br)
-    if r.returncode == 2:
-        return False, "not on origin"
+    """(commit to delete or "", why not). --clean deletes the remote branch only
+    when its commit is merged, this machine pushed it first, and no open PR is
+    based on it: deleting the base of an open PR makes GitHub close that PR."""
+    ref = "refs/heads/" + br
+    r = git("-C", main, "ls-remote", "origin", ref)
     if r.returncode != 0:
-        return False, "origin could not be read, so origin/%s is left" % br
+        return "", "origin could not be read, so origin/%s is left" % br
+    # ls-remote matches the end of a ref name: take the exact one.
+    oid = next((l.split("\t")[0] for l in r.stdout.splitlines() if l.split("\t")[1:] == [ref]), "")
+    if not oid:
+        return "", "not on origin"
     if from_origin(main, br):
-        return False, "origin/%s is left: the local branch was taken from it" % br
+        return "", "origin/%s is left: the local branch was taken from it, or nothing shows who pushed it" % br
+    if not lands(main, br, oid):
+        return "", "origin/%s is left: it has commits that are not merged" % br
     ups = gh(main, "pr", "list", "--base", br, "--state", "open",
              "--json", "number", "--limit", "20")
     if ups is None:
-        return False, "GitHub could not say whether an open PR is based on it, so origin/%s is left" % br
+        return "", "GitHub could not say whether an open PR is based on it, so origin/%s is left" % br
     if ups:
-        return False, "origin/%s is left: open PR %s is based on it" % (
+        return "", "origin/%s is left: open PR %s is based on it" % (
             br, ", ".join("#%s" % u["number"] for u in ups))
-    return True, ""
+    return oid, ""
 
 home = os.path.expanduser("~")
 def short(p):
@@ -2828,9 +2849,10 @@ main = trees[0]["path"].rstrip("/") if trees else ""
 
 # --- whose is it ------------------------------------------------------------
 # Every agent works as the same git and GitHub user, so neither can say which
-# agent made a tree. The board's branch history can: a row for each session on
-# each branch, written at its start, at `hold` and at each file it writes. It says
-# who WORKED there, so "made" needs more than a row (see owner).
+# agent made a tree. The board keeps two records. The branch history has a row for
+# each session on each branch: who WORKED there, which only counts against a
+# removal. The made record has the commands that make a tree or branch, with the
+# session that ran them: the only proof for one (see owner).
 me_pid, me_sid = os.environ["SELF_PID"], os.environ["SELF_SID"]
 me_agent, me_start = os.environ["SELF_AGENT"], when(os.environ["SELF_START"])
 names = [n for n in os.environ["NAMES"].splitlines() if n]
@@ -2855,40 +2877,43 @@ hist = []
 for h in sorted(glob.glob(os.path.join(os.environ["HISTD"], "*.tsv"))):
     if os.path.basename(h)[:-4] >= os.environ["CUTOFF"]:
         hist += history(h, "")
-peer_live = {}                        # (peer, pid, name) -> the branch it says it is on
+peer_live = {}                        # (peer, pid) -> its name and the branch it says it is on
 for l in os.environ["PEERS"].split():
     d = os.path.join(os.environ["REMOTED"], l)
     hist += history(os.path.join(d, "history.tsv"), l)
     # A mirror the relay has not refreshed still counts: it cannot say they left.
     for c in read_rows(os.path.join(d, "sessions.tsv")):
         if len(c) >= 9:
-            peer_live[(l, c[0], c[2])] = c[6]
+            peer_live[(l, c[0])] = (c[2], c[6])
 
 def is_me(r):
     if not me_pid or r["host"]:
         return False
     if me_sid != "-" and r["sid"] != "-":
         return r["sid"] == me_sid
+    if me_agent == "codex":
+        return False                  # one pid, many threads: the pid says nothing
     return r["pid"] == me_pid and me_start > 0 and r["t"] >= me_start
 
 def is_live_row(r):
     """Written by a session that is live now and is not the caller."""
     if r["host"]:
-        return (r["host"], r["pid"], r["name"]) in peer_live
+        return (r["host"], r["pid"]) in peer_live
     if any(r["pid"] == o[0] and r["t"] >= when(o[1]) for o in others):
         return True
     # Another thread of the caller's own Codex daemon: same pid, same file.
-    return me_agent == "codex" and r["pid"] == me_pid and r["t"] >= me_start and not is_me(r)
+    # A row with no id can be the caller's own, so it is no proof of another.
+    return (me_agent == "codex" and r["pid"] == me_pid and r["t"] >= me_start
+            and "-" not in (r["sid"], me_sid) and r["sid"] != me_sid)
 
 def who_key(r):
-    return (r["host"], r["pid"], r["sid"], r["name"] if r["host"] else "")
+    return (r["host"], r["pid"], r["sid"])   # not the name: a live session can change it
 
 latest = {}
 for r in hist:
     k = who_key(r)
     if k not in latest or r["t"] >= latest[k]["t"]:
         latest[k] = r
-first_seen = min([r["t"] for r in hist if is_me(r)] + ([me_start] if me_start else []), default=None)
 # Threads of one Codex daemon share a session file, and a row carries the id in
 # that file: the work of one thread can stand under the id of another.
 shared_pid = me_agent == "codex" and any(
@@ -2911,10 +2936,14 @@ def created(main, br):
         return None, how
 
 def from_origin(main, br):
-    """The local branch started as a copy of origin's: someone had pushed it, and
-    a reviewer or a second agent took it. Its origin side is not ours to delete."""
+    """Not shown to be ours on origin. Ours needs both: the local branch was made
+    here and not from origin's copy (a checkout, or `git fetch origin x:x`), and
+    the first this clone knew of origin's was its own push."""
     _, how = created(main, br)
-    return not how or how.rstrip().endswith("origin/" + br)
+    if not how.startswith("branch: Created from ") or how.rstrip().endswith(("origin/" + br, "FETCH_HEAD")):
+        return True
+    r = git("-C", main, "reflog", "show", "--format=%gs", "refs/remotes/origin/" + br)
+    return ([l for l in r.stdout.splitlines() if l.strip()] or [""])[-1] != "update by push"
 
 def in_use(br):
     """The other live session that is on this branch, or ""."""
@@ -2929,19 +2958,46 @@ def in_use(br):
     for r in hist:
         if r["br"] == br and now - r["t"] < recent and is_live_row(r):
             return "%s is live and worked on this branch a short time ago" % label(r)
-    for (l, _, name), b in peer_live.items():
+    for (l, _), (name, b) in peer_live.items():
         if b == br:
             return "%s on %s is live and on this branch" % (name, l)
     return ""
 
+makes = []                            # the caller's own commands that made something here
+repo_dir = os.path.realpath(os.path.join(main, git(
+    "-C", main, "rev-parse", "--git-common-dir").stdout.strip())) if main else ""
+if me_sid not in ("", "-"):
+    for h in sorted(glob.glob(os.path.join(os.environ["MADED"], "*.jsonl"))):
+        if os.path.basename(h)[:-6] < os.environ["CUTOFF"]:
+            continue
+        with open(h, errors="replace") as f:
+            for l in f:
+                try:
+                    m = json.loads(l)
+                    if m["sid"] == me_sid and repo_dir in m["repos"]:
+                        makes.append(m)
+                except (ValueError, KeyError, TypeError):
+                    pass
+
+def made_at(t, ms):
+    """One of those commands was running at that time. A call ends in 10 minutes."""
+    return t is not None and any(m["t"] - 2 <= t <= m["t"] + 600 for m in ms)
+
+def tree_time(path):
+    """When git made the worktree: it writes this file then, and never again."""
+    d = git("-C", path, "rev-parse", "--absolute-git-dir").stdout.strip()
+    try:
+        return int(os.stat(os.path.join(d, "commondir")).st_mtime) if d else None
+    except OSError:
+        return None
+
 def owner(br, path=""):
-    """"" when the board proves that the calling session made this branch, else
-    why it does not. Proof is both of these:
-      - it is the only session with a row on the branch, on this machine or a peer;
-      - the branch was made after the session was first seen, or the session was
-        started in the tree (the tree was made for it).
-    A reviewer that wrote one file in a tree whose maker left no row fails the
-    second."""
+    """"" when the board proves that the calling session made this branch, and the
+    tree at this path, else why it does not. Proof is both of these:
+      - the session ran a command that names the branch (and one that names this
+        exact path) in this repo, and git made it while that command ran, so an
+        earlier tree or branch of the same name does not count;
+      - no other session has a row on the branch, on this machine or a peer."""
     if br in ("(detached)", base):
         return "no branch of its own, so no record of who made it"
     rows = [r for r in hist if r["br"] == br]
@@ -2952,38 +3008,41 @@ def owner(br, path=""):
         return "%s worked on it" % ", ".join(by[:2] + (["%d more" % (len(by) - 2)] if len(by) > 2 else []))
     if not me_pid:
         return "no record of who made it, and you are not on the board"
-    stem = os.path.basename(main)
-    if not any(is_me(r) and (r["repo"] in (stem, os.path.basename(path)) or r["repo"].startswith(stem + "-"))
-               for r in rows):
+    trees_here = [m for m in makes if m["tree"] and path in m["paths"]] if path else []
+    named = [m for m in makes if br in m["words"]]
+    if path and os.path.basename(path) == br:
+        named += trees_here               # git worktree add ../x: the branch is x
+    if path and not made_at(tree_time(path), trees_here) or not made_at(created(main, br)[0], named):
         return "no record of who made it"
     if shared_pid:
         return "your process runs more than one Codex thread, and the record cannot tell them apart"
-    if path and path == self_repo:
-        return ""
-    t, _ = created(main, br)
-    if t is None or first_seen is None:
-        return "no record of when it was made"
-    if t < first_seen - 5:
-        return "it was made before your session started"
     return ""
 
 def tool_tree(path):
     """In a hidden directory (.claude/worktrees, ~/.codex/...): the tool that made
-    it keeps its own state about it."""
+    it keeps its own state about it. For a tree beside the main checkout only its
+    own name counts: the checkout itself can be under a hidden directory."""
+    if os.path.dirname(path) == os.path.dirname(main):
+        return os.path.basename(path).startswith(".")
     return any(x.startswith(".") for x in path.split("/") if x)
 
 # What the caller named: a worktree's path or a branch. Each must be there.
 name_paths, name_brs = set(), set()
 if names:
-    known = {t["path"].rstrip("/"): t for t in trees[1:]}
+    known = {t["path"].rstrip("/") for t in trees[1:]}
+    on = {t["branch"]: t["path"].rstrip("/") for t in trees[1:] if t["branch"]}
+    # The names git lists, not what it can resolve: feat/x~1 is a commit, no branch.
+    local = set(git("-C", main, "for-each-ref", "refs/heads", "--format=%(refname:lstrip=2)").stdout.split())
     bad = []
     for n in names:
         p = os.path.realpath(n)
-        if p in known:
+        if p in known and n in local and on.get(n) != p:
+            bad.append(n + " (both a directory and another branch)")
+        elif p in known:
             name_paths.add(p)
-        elif any(t["branch"] == n for t in trees[1:]):
-            name_paths.add([t["path"].rstrip("/") for t in trees[1:] if t["branch"] == n][0])
-        elif n != base and n != trees[0]["branch"] and tip(main, n):
+        elif n in on:
+            name_paths.add(on[n])
+        elif n in local and n not in (base, trees[0]["branch"]):
             name_brs.add(n)
         else:
             bad.append(n)
@@ -3032,7 +3091,7 @@ for i, t in enumerate(trees):
         rows.append((path, br, "an agent is working here", None))
     elif mode != "report" and (busy := in_use(br)):
         rows.append((path, br, busy, None))
-    elif tool_tree(path) and not sibling or mode == "report" and not sibling and why:
+    elif tool_tree(path) or mode == "report" and not sibling and why:
         note = "another tool manages this one — leave it to that tool"
         if br in merged and br != base:
             note += " (its branch is merged)"
@@ -3174,7 +3233,7 @@ def branch_rows():
         else:
             continue
         steps = ["git -C %s branch %s %s" % (main, flag, br)]
-        rdel, rwhy = False, ""
+        rdel, rwhy = "", ""
         rsha = remote.get(br)
         if not remote_ok:
             rwhy = "origin could not be read, so origin/%s is left" % br
@@ -3190,9 +3249,8 @@ def branch_rows():
                         None, [], False, ""))
             continue
         elif from_origin(main, br):
-            rwhy = "origin/%s is left: the local branch was taken from it" % br
-        elif not (rsha == pr.get("headRefOid") or is_ancestor(main, rsha, pr.get("headRefOid"))
-                  or is_ancestor(main, rsha, "origin/" + base)):
+            rwhy = "origin/%s is left: the local branch was taken from it, or nothing shows who pushed it" % br
+        elif not lands(main, br, rsha, pr):
             rwhy = "origin/%s is left: it has moved past the head of PR #%s" % (br, pr["number"])
         else:
             # remote_verdict's test, from one GitHub call for the whole repo: an
@@ -3209,9 +3267,9 @@ def branch_rows():
                 rwhy = "origin/%s is left: open PR %s is based on it" % (
                     br, ", ".join("#%s" % n for n in open_bases[br]))
             else:
-                rdel = True
+                rdel = rsha
         if rdel:
-            steps.append("git -C %s push origin --delete %s" % (main, br))
+            steps.append("git -C %s %s" % (main, " ".join(push_delete(br, rdel))))
         out.append((br, how, flag, steps, rdel, rwhy))
     return out
 
@@ -3259,7 +3317,7 @@ for path, br, note, flag in rows:
     if caches:
         steps.insert(0, "rm -r " + " ".join(os.path.join(path, c.rstrip("/")) for c in caches))
     if rdel:
-        steps.append("git -C %s push origin --delete %s" % (main, br))
+        steps.append("git -C %s %s" % (main, " ".join(push_delete(br, rdel))))
     if mode == "dry":
         print("would remove  %s  %s%s" % (item, " && ".join(steps),
                                          "  (%s)" % rwhy if rwhy else ""))
@@ -3292,7 +3350,7 @@ for path, br, note, flag in rows:
         continue
     done = "worktree, branch %s" % br
     if rdel:
-        r = git("-C", main, "push", "origin", "--delete", br)
+        r = git("-C", main, *push_delete(br, rdel))
         if r.returncode != 0:
             failed = True
             print("stopped  %s  (%s removed, but the push to delete origin/%s failed: %s)"
@@ -3320,7 +3378,7 @@ for br, note, flag, steps, rdel, rwhy in brows:
         continue
     done = "branch %s" % br
     if rdel:
-        r = git("-C", main, "push", "origin", "--delete", br)
+        r = git("-C", main, *push_delete(br, rdel))
         if r.returncode != 0:
             failed = True
             print("stopped  %s  (branch deleted, but the push to delete origin/%s failed: %s)"
@@ -3368,15 +3426,21 @@ cmd_worktrees() {   # cmd_worktrees [--clean|--dry-run] [dir] [path|branch]...
   done
   # --dry-run, alone or with --clean, acts on nothing.
   [ "$dry" = 1 ] && mode=dry
-  # A linked worktree is a name, any other directory of a repo is where to look,
-  # and the rest are branches. All of them belong to one repo.
+  # A linked worktree is a name, a main checkout is where to look, and the rest
+  # are branches. All of them belong to one repo. A directory inside a checkout is
+  # only where to look for the report: with --clean, a folder that has the name of
+  # a branch would turn a run on that name into a run on everything.
   local repo="" names="" top main r
   while IFS= read -r a; do
     [ -n "$a" ] || continue
-    if [ -d "$a" ] && top=$(repo_of "$a") && [ -n "$top" ]; then
+    if [ -d "$a" ] && top=$(repo_of "$a") && [ -n "$top" ] \
+       && { [ "$mode" = report ] || [ "$(cd "$a" && pwd -P)" = "$top" ]; }; then
+      if [ "$mode" != report ] && git show-ref --verify --quiet "refs/heads/$a" 2>/dev/null; then
+        printf '%s is both a directory and a branch: give the full path. Nothing was done.\n' "$a" >&2; return 1
+      fi
       main=$(git -C "$top" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
       r=$top
-      if [ "$mode" != report ] && [ "$(cd "$a" && pwd -P)" = "$top" ] && [ "$top" != "$main" ]; then
+      if [ "$mode" != report ] && [ "$top" != "$main" ]; then
         names="$names$top"$'\n'; r=$main
       fi
       if [ -n "$repo" ] && [ "$repo" != "$r" ]; then
@@ -5529,9 +5593,9 @@ cmd_sweep() {
   # Branch history goes after its own keep window, by the day in its file name.
   local hcut; hcut=$(days_ago "$HISTORY_KEEP_DAYS") || hcut=""
   if [ -n "$hcut" ]; then
-    for f in "$HISTD"/*.tsv; do
+    for f in "$HISTD"/*.tsv "$MADED"/*.jsonl; do
       [ -e "$f" ] || continue
-      local hday; hday=$(basename "$f" .tsv)
+      local hday; hday=$(basename "$f"); hday=${hday%.*}
       case "$hday" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) continue ;; esac
       [ "$hday" \< "$hcut" ] && rm -f "$f"
     done
@@ -6393,6 +6457,77 @@ EOF
   exit 0
 }
 
+# The proof of who made a worktree or a branch, for `worktrees --clean`: the
+# session that ran the command. Every agent has the same git user, and a branch
+# history row says only who worked there. One JSON line for each such command:
+# when, the session id the host gave, the repos and paths it can mean, and its
+# words. The command has not run yet, so a line alone proves nothing: --clean
+# compares it with the time git gives for the tree or branch. A command this
+# cannot read (a script, a variable from elsewhere) leaves no line, and the agent
+# then names what it made. It never decides on the call, so no failure here counts.
+note_made() {   # note_made <hook payload> <cwd> <command>
+  case "$3" in
+    *worktree*add*|*checkout*-[bB]*|*switch*-[cC]*|*switch*--create*|*" branch "[!-]*) ;;
+    *) return 0 ;;
+  esac
+  PAYLOAD=$1 CWD=$2 CMD=$3 command python3 - "$MADED/$(date +%F).jsonl" <<'PY' >/dev/null 2>&1 || true
+import json, os, re, shlex, subprocess, sys, time
+sid = json.loads(os.environ["PAYLOAD"]).get("session_id") or ""
+if not sid or sid == "-":
+    sys.exit(0)
+env = dict(os.environ)
+bases = [os.path.realpath(os.environ["CWD"] or os.getcwd())]
+makes = []
+def value(w):
+    w = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: env.get(m[1] or m[2], m[0]), w)
+    return os.path.expanduser(w)
+def base(d):
+    for b in list(bases):
+        q = os.path.realpath(os.path.join(b, d))
+        if q not in bases and os.path.isdir(q):
+            bases.append(q)
+lex = shlex.shlex(os.environ["CMD"].replace("\\\n", " ").replace("\n", " ; "),
+                  posix=True, punctuation_chars=";&|()")
+lex.whitespace_split, lex.commenters = True, ""
+cmds = [[]]
+for w in lex:
+    if set(w) <= set(";&|()"):
+        cmds.append([])
+    else:
+        cmds[-1].append(w)
+for c in cmds:
+    while c and re.match(r"^[A-Za-z_]\w*=", c[0]):
+        k, _, v = c.pop(0).partition("=")
+        env[k] = value(v)
+    c = [value(w) for w in c]
+    if len(c) > 1 and c[0] == "cd":
+        base(c[1])
+    if not c or os.path.basename(c[0]) != "git":
+        continue
+    a = c[1:]
+    while a and a[0].startswith("-"):
+        if a[0] == "-C" and len(a) > 1:
+            base(a[1])
+        a = a[2 if a[0] in ("-C", "-c") else 1:]
+    tree = a[:2] == ["worktree", "add"]
+    if tree or a[:1] == ["branch"] and len(a) > 1 and not a[1].startswith("-") \
+            or a[:1] in (["checkout"], ["switch"]) and set(a) & {"-b", "-B", "-c", "-C", "--create"}:
+        makes.append((tree, [w for w in a[2 if tree else 1:] if not w.startswith("-")]))
+if not makes:
+    sys.exit(0)
+repos = set()
+for b in bases:
+    r = subprocess.run(["git", "-C", b, "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=5)
+    if r.returncode == 0:
+        repos.add(os.path.realpath(os.path.join(b, r.stdout.strip())))
+with open(sys.argv[1], "a") as f:
+    for tree, words in makes:
+        paths = sorted({os.path.realpath(os.path.join(b, w)) for w in words for b in bases}) if tree else []
+        f.write(json.dumps({"t": int(time.time()), "sid": sid, "tree": tree, "repos": sorted(repos),
+                            "paths": paths, "words": words}) + "\n")
+PY
+}
+
 hook_pretool() {
   local payload tool cmd cwd scan repo policy conflicts path
   payload=$(cat)
@@ -6459,6 +6594,7 @@ EOF
     *) hook_refuse "the command parser failed, exit $crc" ;;
   esac
   [ -n "$cmd" ] || exit 0
+  note_made "$payload" "$cwd" "$cmd"
   case "$cmd" in *AGENT_BOARD_OVERRIDE*) exit 0;; esac
   local src=0
   scan=$(printf '%s' "$cmd" | scan_text) || src=$?
