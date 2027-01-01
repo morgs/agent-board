@@ -47,7 +47,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ "$list" = 0 ]; then
-  echo "start $pb $target$limit" >> "$FAKE_LOG"; sleep "${FAKE_SLEEP:-0}"
+  echo "start $pb $target$limit" >> "$FAKE_LOG"
+  [ -n "${FAKE_RELEASE:-}" ] && { echo "file ${DEPLOYLOCK_RELEASE:-unset}" >> "$FAKE_LOG"; [ -n "${DEPLOYLOCK_RELEASE:-}" ] && touch "$DEPLOYLOCK_RELEASE"; }
+  sleep "${FAKE_SLEEP:-0}"
   echo "end $pb $target$limit" >> "$FAKE_LOG"; exit 0
 fi
 [ "$limit" = nosuch ] && { echo 'ERROR! no hosts to target' >&2; exit 1; }
@@ -201,6 +203,34 @@ want 'a queued global run is not overtaken'      '1' "$rc"
 want 'and the late run is told why'              'queued ahead of this one' "$out"
 want 'naming the global run ahead of it'         '1. Tester · t1 — global' "$out"
 idle
+
+echo
+echo 'shared hosts handed back early'
+L="$AGENT_BOARD_DIR/locks"
+: > "$FAKE_LOG"
+FAKE_RELEASE=1 FAKE_SLEEP=7 "$DL" ansible-playbook refresh.yml -e target_host=dev1 >"$T/rel.out" 2>&1 & a=$!; BG+=("$a")
+wait_owner deploy.dev1.owner
+out=$("$DL" --wait 5 ansible-playbook refresh.yml -e target_host=dev2 2>&1); rc=$?
+want 'a second refresh starts once the first hands them back' '0' "$rc"
+want 'while the first still runs'               'env dev1: held by pid' "$("$DL" --status)"
+want 'the holder no longer shows a shared host' 'none' "$("$DL" --status | grep -q 'shared:  ' && echo some || echo none)"
+want 'the wrapper says what it released'        'released the shared hosts: backup1' "$(cat "$T/rel.out")"
+out=$("$DL" ansible-playbook site.yml -l dev1 2>&1); rc=$?
+want 'the target stays locked'                  '1' "$rc"
+out=$("$DL" ansible-playbook site.yml 2>&1); rc=$?
+want 'and a global run stays out'               '1' "$rc"
+# The next holder of backup1 must keep its lock and its owner record when the first ends.
+FAKE_SLEEP=9 "$DL" ansible-playbook refresh.yml -e target_host=dev2 >/dev/null 2>&1 & BG+=($!)
+wait_owner deploy.backup1.owner
+wait "$a"; want 'the first run ends normally'   '0' "$?"
+want 'the next holder keeps its owner record'   '"target": "dev2"' "$(cat "$L/deploy.backup1.owner" 2>&1)"
+out=$("$DL" ansible-playbook site.yml -l backup1 2>&1); rc=$?
+want 'and its lock'                             '1' "$rc"
+idle
+want 'no release file is left behind'           '0' "$(ls "$L" | grep -c 'release$')"
+: > "$FAKE_LOG"
+DEPLOYLOCK_RELEASE="$T/outer" FAKE_RELEASE=1 "$DL" ansible-playbook site.yml -l app1 >/dev/null 2>&1
+want 'a run with no shared host gets no file'   'file unset' "$(cat "$FAKE_LOG")"
 
 echo
 echo 'the queue — first in, first out'

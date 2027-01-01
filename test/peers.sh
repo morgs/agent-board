@@ -264,6 +264,20 @@ out=$(dl "$A" lamp true 2>&1); rc=$?
 check 'the refusal left no local lock behind' "$(dl "$A" lamp --status --brief >/dev/null 2>&1; echo $?)" 0
 wait "$jb"
 
+# The hub side of an early release: the named shared host goes, the target stays.
+mkfifo "$T/hold.in"
+AGENT_BOARD_DIR="$B" "$B/bin/deploylock" --hold --keys backup1,dev1 < "$T/hold.in" >"$T/hold.out" 2>&1 & jh=$!
+exec 7> "$T/hold.in"
+printf '{"agent": "lamp@alpha", "target": "dev1", "targets": ["dev1"]}\n' >&7
+until_there "$B/locks/deploy.backup1.owner"
+printf 'RELEASE backup1,dev1\n' >&7
+until_gone "$B/locks/deploy.backup1.owner"
+hubtry() { AGENT_BOARD_DIR="$B" "$B/bin/deploylock" --hold --keys "$1" </dev/null >/dev/null 2>&1; echo $?; }
+check 'the hub lets go of a shared host early' "$(hubtry backup1)" 0
+check 'but never of the target'                "$(hubtry dev1)" 1
+exec 7>&-; wait "$jh"
+check 'and frees the target at the end'        "$(hubtry dev1)" 0
+
 # The wrapper dies, the deploy does not: the deploy keeps both locks.
 dl "$A" lamp sleep 2 >/dev/null 2>&1 & ja=$!
 until_there "$B/locks/deploy.owner"

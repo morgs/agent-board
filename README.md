@@ -1310,6 +1310,23 @@ backup server, while a refresh and an unrelated deploy to a third host still run
 side by side. Locks are always taken in one order — gate, global, then hosts sorted
 — so two runs that share hosts cannot deadlock.
 
+A playbook that is done with its shared hosts before it ends can hand them back. It
+creates the file named in `$DEPLOYLOCK_RELEASE`, which is set only for a run that has
+shared hosts:
+
+    - hosts: localhost
+      tasks:
+        - ansible.builtin.file:
+            path: "{{ lookup('env', 'DEPLOYLOCK_RELEASE') }}"
+            state: touch
+            mode: "0600"
+          when: lookup('env', 'DEPLOYLOCK_RELEASE') | length > 0
+
+The wrapper sees the file within about a second and unlocks the shared hosts, on the
+hub too. The target and the shared hold on the global lock stay until the run ends.
+There is no way to take the hosts back, so do this only after the last play that uses
+them.
+
     # deploylock: global      this playbook always takes the global lock
     # deploylock: reviewed    no shared hosts, but checked: may resolve without -l,
                               and its delegate_to lines are known to be safe

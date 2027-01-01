@@ -47,6 +47,11 @@ A playbook can carry directives in a comment, anywhere in the file:
                                          to one environment, and its delegate_to
                                          lines are known to be safe.
 
+A playbook that uses its shared hosts only at the start can hand them back early:
+it creates the file named in $DEPLOYLOCK_RELEASE (set only when the run has shared
+hosts), and within a second or so this wrapper lets go of the shared hosts, here
+and on the hub. The target and the global lock stay held to the end.
+
 A single delegate_to line, in a playbook or a role, can vouch for itself instead:
 
     delegate_to: "{{ hub }}"   # deploylock: safe
@@ -911,6 +916,29 @@ def take_locks(name, keys, wait, info, deadline):
     return held
 
 
+def let_go(name, keys, held, owners, info, drop):
+    """Release some of a run's hosts while it goes on. Never its targets, and never
+    the global lock. -> the hosts released.
+
+    The unlock reaches the command too: it inherited these fds, and a flock belongs
+    to the open file, not to one process's copy of it. The owner record goes first,
+    so it can never be the next holder's record that is removed. `owners` shrinks in
+    place, for the same reason: the caller removes what is left in it at the end."""
+    drop = [k for k in keys if k in set(drop) and k not in targets_of(info)
+            and k in info["keys"]]
+    for k in drop:
+        path = owner_path(name, k)
+        owners.remove(path)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        fcntl.flock(held[1 + keys.index(k)], fcntl.LOCK_UN)
+    info["keys"] = [k for k in info["keys"] if k not in drop]
+    write_owner(owners, info)
+    return drop
+
+
 # ---------------------------------------------------------------- the hub, across machines
 
 def hub_peer():
@@ -1014,8 +1042,10 @@ def hold(name, keys, wait):
     try:
         sys.stdout.write("HELD\n")
         sys.stdout.flush()
-        while sys.stdin.buffer.read(4096):
-            pass
+        for line in iter(sys.stdin.readline, ""):
+            word, _, rest = line.strip().partition(" ")
+            if word == "RELEASE":
+                let_go(name, keys, held, owners, info, rest.split(","))
     except (OSError, KeyboardInterrupt):
         pass
     finally:
@@ -1187,7 +1217,14 @@ def main(argv):
             os.set_blocking(fd, True)
         except OSError:
             pass
-    env = None
+    # An outer deploylock's file must not reach this command.
+    env = {k: v for k, v in os.environ.items() if k != "DEPLOYLOCK_RELEASE"}
+    release = None
+    if shared:
+        release = os.path.join(LOCKS, "%s.%d.release" % (name, os.getpid()))
+        if os.path.exists(release):
+            os.unlink(release)
+        env["DEPLOYLOCK_RELEASE"] = release
     if os.sep not in cmd[0] and not shutil.which(cmd[0]):
         # The same virtualenv fallback find_tool uses: an agent shell that never
         # activated the deploy checkout's .venv would otherwise resolve the target
@@ -1196,7 +1233,7 @@ def main(argv):
         cand = os.path.join(venv_bin, cmd[0])
         if os.access(cand, os.X_OK):
             cmd = [cand] + cmd[1:]
-            env = dict(os.environ, VIRTUAL_ENV=os.path.dirname(venv_bin),
+            env.update(VIRTUAL_ENV=os.path.dirname(venv_bin),
                        PATH=venv_bin + os.pathsep + os.environ.get("PATH", ""))
     proc = None
     try:
@@ -1208,6 +1245,22 @@ def main(argv):
         proc = subprocess.Popen(cmd, pass_fds=keep, env=env)
         info["child"] = proc.pid
         write_owner(owners, info)
+        while release:
+            try:
+                return proc.wait(timeout=POLL)
+            except subprocess.TimeoutExpired:
+                pass
+            if os.path.exists(release):
+                gone = let_go(name, keys, held, owners, info, shared)
+                if hub_proc:
+                    try:
+                        hub_proc.stdin.write(("RELEASE %s\n" % ",".join(gone)).encode())
+                        hub_proc.stdin.flush()
+                    except OSError:
+                        pass   # the hub keeps them until the run ends
+                print("deploylock: released the shared hosts: %s" % ", ".join(gone),
+                      file=sys.stderr)
+                break
         return proc.wait()
     except FileNotFoundError:
         print("deploylock: no such command: %s" % cmd[0], file=sys.stderr)
@@ -1223,7 +1276,7 @@ def main(argv):
         return 130
     finally:
         board("note", "released %s lock" % name)
-        for p in owners:
+        for p in owners + ([release] if release else []):
             try:
                 os.unlink(p)
             except Exception:
